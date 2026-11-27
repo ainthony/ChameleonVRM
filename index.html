@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <link rel="stylesheet" href="/src/style.css" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <title>ChameleonVRM</title>
+    <!-- Website icon: put your image in the "public" folder and type its file name in both lines below. -->
+    <link rel="icon" href="/icon.png" />
+    <link rel="apple-touch-icon" href="/icon.png" />
+  </head>
+  <body>
+    <canvas id="stage"></canvas>
+    <!-- Tracking source only: never displayed (no preview, by design). -->
+    <video id="cam" playsinline muted aria-hidden="true" tabindex="-1"></video>
+
+    <div id="hint" hidden>Tap the <b>person</b> button (bottom right) to select or upload an avatar.</div>
+    <div id="toast" hidden></div>
+    <div id="fps"></div>
+
+    <!-- Right-edge icon rail -->
+    <nav id="rail" aria-label="Panels">
+      <button type="button" id="btn-info" data-panel="info" data-icon="info" title="Info" aria-label="Info" aria-pressed="false"></button>
+      <button type="button" id="btn-settings" data-panel="settings" data-icon="gear" title="Settings" aria-label="Settings" aria-pressed="false"></button>
+      <button type="button" id="btn-export" data-panel="export" data-icon="download" title="Export" aria-label="Export" aria-pressed="false"></button>
+      <button type="button" id="btn-freeze" data-icon="pause" title="Stop all moving textures and props (use it if the model slows down)" aria-label="Stop animations" aria-pressed="false"></button>
+      <button type="button" id="btn-pip" data-icon="pip" title="Pop out avatar only (picture-in-picture)" aria-label="Pop out avatar only" aria-pressed="false" hidden></button>
+      <button type="button" id="btn-hideui" data-icon="eye" title="Hide interface (move to the right edge or bottom-right to bring it back)" aria-label="Hide interface" aria-pressed="false"></button>
+    </nav>
+
+    <!-- Info (opens beside the rail) -->
+    <aside id="panel-info" class="panel right" hidden aria-label="Info">
+      <header><h2>ChameleonVRM <small id="app-version"></small></h2><button type="button" class="close" data-close="info" data-icon="x" aria-label="Close"></button></header>
+      <div class="scroll">
+        <ul class="help">
+          <li><b>Drag</b> the avatar to turn it left/right or tilt it up/down, <b>pinch</b> to zoom, <b>two fingers</b> to move. Double-tap resets the view.</li>
+          <li><b>Bottom right:</b> camera on/off, select an avatar (examples, saved ones, or upload your own .vrm), and background colour.</li>
+          <li><b>Gear:</b> tracking, camera, expressions, lighting, performance and view settings.</li>
+          <li><b>Shirt:</b> every texture on the model, with hide, recolour, replace and stackable effect layers (animated GIF, APNG, WebP and MP4 work).</li>
+          <li><b>Undo / redo:</b> Ctrl+Z undoes texture, prop and lighting edits; Ctrl+Shift+Z or Ctrl+Y redoes them (Cmd on a Mac).</li>
+          <li><b>Box:</b> props. Add images, GIFs or videos as flat planes that follow a bone (head, hand, shoulder…). They are lit by the Lighting settings too.</li>
+          <li><b>Pop-out:</b> floats just the avatar in a small always-on-top window (no controls). Not every browser supports it.</li>
+          <li><b>Eye:</b> hides the interface. It comes back while you hover (or tap) the right edge or the bottom-right corner. There is no camera preview, so the camera feed is never shown.</li>
+          <li><code>.vsfavatar</code> files are Unity bundles and can't run in a browser. Export VRM 1.0 from Unity (UniVRM) or Blender instead.</li>
+        </ul>
+      </div>
+    </aside>
+
+    <!-- Settings: opens to the right -->
+    <aside id="panel-settings" class="panel right" hidden aria-label="Settings">
+      <header><h2>Settings</h2><button type="button" class="close" data-close="settings" data-icon="x" aria-label="Close"></button></header>
+      <div class="scroll">
+        <fieldset>
+          <legend>Tracking</legend>
+          <label class="chk"><input id="body" type="checkbox" /> Body (shoulders move the torso)</label>
+          <label class="chk"><input id="arms" type="checkbox" /> Arms (needs elbows in frame)</label>
+          <label class="chk"><input id="hands" type="checkbox" /> Fingers (heavier)</label>
+          <label>Upper-body movement <input id="torsoGain" type="range" min="0" max="3" step="0.05" /></label>
+          <label class="chk" title="Show the reminder about what a .vrm export contains"><input id="show-export-note" type="checkbox" /> Remind me what Export as .vrm includes</label>
+          <label title="Higher removes the tiny shakes when you sit still. Lower reacts faster.">Steadiness <input id="steady" type="range" min="0" max="1" step="0.05" /></label>
+        </fieldset>
+
+        <fieldset>
+          <legend>Camera</legend>
+          <label>Camera <select id="cam-select"><option value="">Default (front camera)</option></select></label>
+          <button id="pos-calib" type="button">Calibrate face position</button>
+          <button id="pos-reset" type="button" hidden>Clear face position calibration</button>
+          <p class="note" id="pos-note">If your camera is above or beside the screen, look at the screen like you normally do and press Calibrate. That posture becomes "looking straight ahead".</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Expressions</legend>
+          <label class="chk"><input id="expressions" type="checkbox" /> Auto expressions</label>
+          <details id="expr-menu" class="dd">
+            <summary>Detect: <span id="expr-sum">all</span></summary>
+            <div class="dd-list">
+              <label class="chk"><input type="checkbox" data-emo="happy" /> Happy</label>
+              <label class="chk"><input type="checkbox" data-emo="angry" /> Angry</label>
+              <label class="chk"><input type="checkbox" data-emo="sad" /> Sad</label>
+              <label class="chk"><input type="checkbox" data-emo="surprised" /> Surprised</label>
+            </div>
+          </details>
+          <label>Strength <input id="exprGain" type="range" min="0.3" max="2.5" step="0.05" /></label>
+          <button id="calib" type="button">Calibrate (hold a neutral face)</button>
+        </fieldset>
+
+        <fieldset>
+          <legend>Lighting (whole model)</legend>
+          <label class="row-color">Light colour <input id="light-tint" type="color" value="#ffffff" /></label>
+          <label>Intensity <input id="light-gain" type="range" min="0" max="200" step="1" /></label>
+          <label>Hue shift <input id="light-hue" type="range" min="-180" max="180" step="1" /></label>
+          <label>Saturation <input id="light-sat" type="range" min="0" max="200" step="1" /></label>
+          <button id="light-reset" type="button">Reset lighting</button>
+          <p class="note">The light colour tints everything; hue shift recolours the whole model. Flat shading has no real lights, so this is a colour grade.</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Performance</legend>
+          <label>Quality
+            <select id="perf">
+              <option value="auto">Auto</option>
+              <option value="quality">Quality</option>
+              <option value="balanced">Balanced</option>
+              <option value="fast">Fast</option>
+            </select>
+          </label>
+          <label class="chk"><input id="physics" type="checkbox" /> Hair / cloth physics</label>
+        </fieldset>
+
+        <fieldset>
+          <legend>View (drag = turn / tilt, pinch = zoom, two-finger drag = move)</legend>
+          <label>Turn (left / right) <input id="view-yaw" type="range" min="-180" max="180" step="1" /></label>
+          <label>Tilt (up / down) <input id="view-pitch" type="range" min="-80" max="80" step="1" /></label>
+          <label>Zoom <input id="view-zoom" type="range" min="0.25" max="6" step="0.01" /></label>
+          <label>Left / right <input id="view-x" type="range" min="-3" max="3" step="0.01" /></label>
+          <label>Up / down <input id="view-y" type="range" min="-3" max="3" step="0.01" /></label>
+          <button id="reset-view" type="button">Reset view</button>
+        </fieldset>
+
+        <fieldset>
+          <legend>If something moves backwards</legend>
+          <label class="chk"><input id="mirror" type="checkbox" /> Mirror view (swap left/right)</label>
+          <label class="chk"><input id="swapBlink" type="checkbox" /> Swap blink eyes</label>
+          <label class="chk"><input id="swapHands" type="checkbox" /> Swap hands</label>
+          <label class="chk"><input id="flipEyeX" type="checkbox" /> Flip eyes left/right</label>
+          <label class="chk"><input id="flipEyeY" type="checkbox" /> Flip eyes up/down</label>
+        </fieldset>
+      </div>
+    </aside>
+
+    <!-- Textures: opens to the left -->
+    <aside id="panel-textures" class="panel left" hidden aria-label="Textures">
+      <header>
+        <h2>Textures <small id="tx-count"></small></h2>
+        <button type="button" class="close" data-close="textures" data-icon="x" aria-label="Close"></button>
+      </header>
+      <div class="tx-tools">
+        <input id="tx-filter" type="search" placeholder="Filter textures…" aria-label="Filter textures" />
+        <button id="tx-showall" type="button" hidden>Show all</button>
+      </div>
+      <div id="tx-list" class="scroll"></div>
+    </aside>
+
+    <!-- Props: images on planes that follow a bone; opens to the left -->
+    <aside id="panel-props" class="panel left" hidden aria-label="Props">
+      <header>
+        <h2>Props <small id="pr-count"></small></h2>
+        <button type="button" class="close" data-close="props" data-icon="x" aria-label="Close"></button>
+      </header>
+      <div class="tx-tools">
+        <button id="pr-add" type="button">+ Add image or 3D model</button>
+        <input id="pick-prop" type="file" hidden />
+      </div>
+      <form id="pr-url-form" class="url-row">
+        <input id="pr-url" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url" placeholder="…or paste a link to an image / GIF / video / .glb" aria-label="Link to an image, GIF, video or 3D model" />
+        <button type="submit">Add</button>
+      </form>
+      <div id="pr-list" class="scroll"></div>
+    </aside>
+
+    <!-- Select avatar: examples + saved avatars + upload -->
+    <aside id="panel-avatars" class="panel center" hidden aria-label="Select avatar">
+      <header><h2>Select avatar</h2><button type="button" class="close" data-close="avatars" data-icon="x" aria-label="Close"></button></header>
+      <div class="scroll">
+        <label class="av-upload">
+          <span class="av-plus" data-icon="plus"></span>
+          <span class="av-up-text"><b>Upload a .vrm</b><small>Saved in this browser so you can pick it again later</small></span>
+          <input id="pick-vrm" type="file" accept=".vrm,.glb,.vsfavatar,application/octet-stream" />
+        </label>
+        <form id="av-url-form" class="url-row">
+          <input id="av-url" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url" placeholder="…or paste a link to a .vrm" aria-label="Link to a .vrm file" />
+          <button type="submit">Load</button>
+        </form>
+        <div id="av-list"></div>
+      </div>
+      <footer class="av-foot">
+        <button id="av-restore" type="button" hidden>Restore example look</button>
+        <p class="note" id="av-copyright" hidden></p>
+        <p class="note" id="av-note"></p>
+      </footer>
+    </aside>
+
+    <aside id="panel-background" class="panel right" hidden aria-label="Background">
+      <header><h2>Background</h2><button type="button" class="close" data-close="background" data-icon="x" aria-label="Close"></button></header>
+      <div class="scroll">
+        <label class="bg-pick">Colour <input id="bg" type="color" /></label>
+        <label class="chk"><input id="bgClear" type="checkbox" /> Transparent (checkered) background</label>
+        <div class="bg-img">
+          <label class="bg-up">Upload custom background<input id="bg-pick" type="file" accept="image/*" hidden /></label>
+          <button id="bg-remove" type="button" hidden>Remove</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Export .vrm: choose what to bake into the file -->
+    <aside id="panel-export" class="panel center" hidden aria-label="Export .vrm">
+      <header><h2>Export .vrm</h2><button type="button" class="close" data-close="export" data-icon="x" aria-label="Close"></button></header>
+      <div class="scroll">
+        <p class="note">Tick what to build into the file. Effect layers set to <b>UV</b> are flattened into the texture image; Chowder layers and the Lighting settings can't be baked.</p>
+        <label class="ex-size">Largest baked texture
+          <select id="ex-size"><option value="4096">4096 px</option><option value="2048">2048 px</option><option value="1024">1024 px</option></select>
+        </label>
+        <details class="ex-sec" open>
+          <summary>Textures <span id="ex-tex-count"></span></summary>
+          <div class="tx-tools"><span class="ex-title">Edited textures</span><button id="ex-all" type="button">All</button><button id="ex-none" type="button">None</button></div>
+          <div id="ex-list"></div>
+        </details>
+        <details class="ex-sec" open>
+          <summary>Props <span id="ex-prop-count"></span></summary>
+          <div id="ex-props-list"></div>
+        </details>
+      </div>
+      <footer class="av-foot">
+        <p class="note" id="ex-summary"></p>
+        <button id="ex-go" type="button" class="primary">Export as .vrm</button>
+        <button id="av-export" type="button" title="A zip you can unpack into public/avatars to ship this look with the site">Export as example (.zip)</button>
+      </footer>
+    </aside>
+
+    <!-- Bottom-right control blob -->
+    <div id="blob">
+<button type="button" id="btn-bg" class="round b-bg" data-panel="background" data-icon="drop" title="Background" aria-label="Background" aria-pressed="false"></button>
+      <button type="button" id="btn-textures" class="round b-tex" data-panel="textures" data-icon="shirt" title="Textures" aria-label="Textures" aria-pressed="false"></button>
+      <button type="button" id="btn-props" class="round b-props" data-panel="props" data-icon="box" title="Props" aria-label="Props" aria-pressed="false"></button>
+      <button type="button" id="btn-avatars" class="round b-model" data-icon="user" title="Select avatar" aria-label="Select avatar" aria-pressed="false"></button>
+      <button type="button" id="start" class="b-cam" data-icon="camera" title="Start camera" aria-label="Start camera" aria-pressed="false"></button>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+    <script>
+      // If the app fails to start, say why instead of leaving a blank page.
+      addEventListener('error', function (e) { showFatal(e.message); });
+      addEventListener('unhandledrejection', function (e) { showFatal(e.reason && e.reason.message); });
+      function showFatal(msg) {
+        var d = document.getElementById('fatal') || document.body.appendChild(document.createElement('pre'));
+        d.id = 'fatal';
+        d.style.cssText = 'position:fixed;left:8px;right:8px;top:8px;z-index:99;margin:0;padding:10px;background:#7a1020;color:#fff;border-radius:8px;white-space:pre-wrap;font:12px/1.4 monospace';
+        d.textContent = 'Something went wrong: ' + (msg || 'unknown error') + '\n(Open the browser console for details.)';
+      }
+    </script>
+  </body>
+</html>
