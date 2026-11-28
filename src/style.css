@@ -5,7 +5,7 @@
   --ink-dim: rgba(255, 255, 255, 0.66);
   --accent: #1d8bff;
   --blob: #284856;
-  --cw: 300px; /* width of the bottom-right button cluster */
+  --cw: 220px; /* width of the bottom-right button cluster */
   --blob-h: calc(var(--cw) * 1.2 + 18px); /* how much height it takes (art + backdrop) */
 }
 * { box-sizing: border-box; }
@@ -153,9 +153,10 @@ body.ui-hidden #fps { display: none; }
 #blob { position: fixed; right: calc(var(--cw) * -0.033); /* the art's flat right end is 25 of its 758 units short of its box: this lets the tail run right off the screen edge */ bottom: 18px; width: var(--cw); aspect-ratio: 758 / 827; z-index: 20; }
 #blob::before { content: ''; position: absolute; inset: -5% 0 -6% -7%; background: var(--blob); border-radius: 58% 0 0 52% / 52% 0 0 46%; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25); z-index: 0; }
 #blob::after { content: ''; position: absolute; inset: 0; background: url('./assets/camera.svg') center / 100% 100% no-repeat; pointer-events: none; z-index: 1; }
-#blob .round, #blob .b-cam { position: absolute; z-index: 2; display: grid; place-items: center; box-sizing: border-box; aspect-ratio: 1; padding: 0; border-radius: 50%; border: calc(var(--cw) * 0.013) solid #16764e; background: var(--blob); color: #fff; cursor: pointer; overflow: hidden; transition: border-color 0.12s, box-shadow 0.12s; }
+#blob .round, #blob .b-cam { position: absolute; z-index: 2; display: grid; place-items: center; box-sizing: border-box; aspect-ratio: 1; padding: 0; border-radius: 50%; border: calc(var(--cw) * 0.013) solid #16764e; background: var(--blob); color: #fff; cursor: pointer; transition: border-color 0.12s, box-shadow 0.12s; }
 #blob .round { width: 12.5%; font-size: calc(var(--cw) * 0.061); }
 #blob .round > [data-icon] { position: relative; }
+#blob .round::before { content: ''; position: absolute; inset: -9px; border-radius: 50%; } /* a bigger touch target than the small circle */
 #blob .round input { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%; }
 #blob .round:hover, #blob .b-cam:hover { filter: brightness(1.2); }
 #blob .round[aria-pressed="true"] { background: #3a6e83; color: #e4f7a6; } /* same outline as the others; an open panel shows as a lighter fill */
@@ -170,7 +171,7 @@ body.ui-hidden #fps { display: none; }
 
 /* small screens: panels take the width, so only one can be open (main.js enforces it) */
 @media (max-width: 720px) {
-  :root { --cw: 250px; }
+  :root { --cw: 170px; }
   .panel.right { right: 52px; width: calc(100vw - 64px); max-height: calc(100dvh - 24px - var(--blob-h)); }
   /* keep messages and the list clear of the blob */
   #toast { left: 8px; bottom: 8px; transform: none; max-width: calc(100vw - var(--cw, 220px) - 24px); text-align: left; }
