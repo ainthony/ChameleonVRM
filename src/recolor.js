@@ -32,6 +32,25 @@ function recolorFn(v) {
   };
 }
 
+/** The shader's "colorize": hue and saturation from `tint` ({ color, amount }, as hsl numbers), lightness from the pixel. */
+function colorizeFn(h, s, amount) {
+  const f = (n, l, a) => {
+    const k = (n + h * 12) % 12;
+    return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+  };
+  return (r, g, b) => {
+    const R = Math.sqrt(r);
+    const G = Math.sqrt(g);
+    const B = Math.sqrt(b);
+    const l = (Math.max(R, G, B) + Math.min(R, G, B)) / 2;
+    const a = s * Math.min(l, 1 - l);
+    const tr = f(0, l, a);
+    const tg = f(8, l, a);
+    const tb = f(4, l, a);
+    return [r + (tr * tr - r) * amount, g + (tg * tg - g) * amount, b + (tb * tb - b) * amount];
+  };
+}
+
 export const recolorLinear = (rgb, v) => (hslActive(v) ? recolorFn(v)(...rgb) : rgb);
 
 const toLinear = new Float32Array(256).map((_, i) => {
@@ -46,7 +65,7 @@ export function sizeOf(img) {
 }
 
 /** Draw `img` (its current frame) to a canvas, recoloured when `hsl` is active. Capped at `max` pixels on a side. */
-export function bakeImage(img, hsl, max = 4096) {
+export function bakeImage(img, hsl, max = 4096, tint = null) {
   const [w0, h0] = sizeOf(img);
   const k = Math.min(1, max / Math.max(w0, h0));
   const w = Math.max(1, Math.round(w0 * k));
@@ -56,13 +75,16 @@ export function bakeImage(img, hsl, max = 4096) {
   canvas.height = h;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(img, 0, 0, w, h);
-  if (hslActive(hsl)) {
+  if (hslActive(hsl) || tint) {
     const data = ctx.getImageData(0, 0, w, h);
     const px = data.data;
-    const fn = recolorFn(hsl);
+    const fn = hslActive(hsl) ? recolorFn(hsl) : null;
+    const cz = tint ? colorizeFn(tint.h, tint.s, tint.amount) : null;
     for (let i = 0; i < px.length; i += 4) {
       if (px[i + 3] === 0) continue;
-      const [r, g, b] = fn(toLinear[px[i]], toLinear[px[i + 1]], toLinear[px[i + 2]]);
+      let [r, g, b] = [toLinear[px[i]], toLinear[px[i + 1]], toLinear[px[i + 2]]];
+      if (fn) [r, g, b] = fn(r, g, b);
+      if (cz) [r, g, b] = cz(r, g, b);
       px[i] = toSrgb8(r);
       px[i + 1] = toSrgb8(g);
       px[i + 2] = toSrgb8(b);
@@ -77,7 +99,7 @@ export function bakeImage(img, hsl, max = 4096) {
  * bottom to top exactly like the shader does (mix by mask luminance x layer alpha x layer opacity), in linear colour.
  * layers: [{ image, mask?, opacity }]. Layer and mask images are stretched over the base, like UV-mode layers are.
  */
-export function bakeLayered({ base, hsl, layers = [], max = 4096 }) {
+export function bakeLayered({ base, hsl, tint = null, layers = [], max = 4096 }) {
   const [w0, h0] = sizeOf(base ?? layers[0]?.image);
   const k = Math.min(1, max / Math.max(w0, h0));
   const w = Math.max(1, Math.round(w0 * k));
@@ -97,6 +119,7 @@ export function bakeLayered({ base, hsl, layers = [], max = 4096 }) {
   const out = read(base, base ? null : '#fff');
   const px = out.data;
   const fn = hslActive(hsl) ? recolorFn(hsl) : null;
+  const cz = tint ? colorizeFn(tint.h, tint.s, tint.amount) : null;
   const L = layers.map((l) => ({ ...l, pix: read(l.image).data, maskPix: l.mask ? read(l.mask).data : null }));
   for (let i = 0; i < px.length; i += 4) {
     if (px[i + 3] === 0) continue;
@@ -104,6 +127,7 @@ export function bakeLayered({ base, hsl, layers = [], max = 4096 }) {
     let g = toLinear[px[i + 1]];
     let b = toLinear[px[i + 2]];
     if (fn) [r, g, b] = fn(r, g, b);
+    if (cz) [r, g, b] = cz(r, g, b);
     for (const l of L) {
       const a = (l.pix[i + 3] / 255) * l.opacity;
       if (a <= 0) continue;

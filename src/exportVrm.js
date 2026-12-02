@@ -4,7 +4,7 @@ import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 import { parseGlb, buildGlb, BinWriter, mergeGltf } from './glb.js';
 import { bakeImage, bakeLayered, canvasPng, hslActive, recolorLinear } from './recolor.js';
 import { MAX_LAYERS } from './flatMaterial.js';
-import { recolorColor } from './textures.js';
+import { colorizeColor, recolorColor, tintActive, tintHs } from './textures.js';
 
 /**
  * Export the current avatar as a .vrm that already contains the texture replacements and the props.
@@ -15,7 +15,7 @@ import { recolorColor } from './textures.js';
  *   - each texture's recolour (hue / saturation / lightness), opacity, and hidden parts
  *   - every visible prop, parented to its bone (images and 3D models, recoloured, with their opacity)
  * Effect layers set to "UV" are flattened into the texture; screen-space layers and the Lighting settings are not baked.
- * options: { textures: { [groupKey]: { name, replace, recolour, opacity, hidden, layers: [ids] } }, props: bool, maxSize } -
+ * options: { textures: { [groupKey]: { name, replace, recolour, colorize, opacity, hidden, layers: [ids] } }, props: bool, maxSize } -
  * anything left out is kept.
  */
 export async function exportVrm({ file, vrm, textures, props, options = {}, onStatus = () => {} }) {
@@ -45,6 +45,7 @@ export function editsOf(g) {
   return {
     replace: !!g.replace,
     recolour: hslActive(g.hsl),
+    colorize: tintActive(g.tint),
     opacity: g.opacity < 1 || (!!g.replace && g.replaceOpacity < 1),
     hidden: g.hidden,
     layers: on.filter((l) => l.mode === 'uv'),
@@ -53,12 +54,12 @@ export function editsOf(g) {
 }
 export const isEdited = (g) => {
   const e = editsOf(g);
-  return e.replace || e.recolour || e.opacity || e.hidden || e.layers.length > 0 || e.screenLayers.length > 0;
+  return e.replace || e.recolour || e.colorize || e.opacity || e.hidden || e.layers.length > 0 || e.screenLayers.length > 0;
 };
 /** Everything kept: { replace, recolour, opacity, hidden, layers: [layer ids] } */
 export const defaultKeep = (g) => {
   const e = editsOf(g);
-  return { replace: true, recolour: true, opacity: true, hidden: true, layers: e.layers.map((l) => l.id) };
+  return { replace: true, recolour: true, colorize: true, opacity: true, hidden: true, layers: e.layers.map((l) => l.id) };
 };
 
 /**
@@ -110,19 +111,22 @@ async function bakeTextures({ json, writer, textures, isVrm0, notes, options }) 
     const layers = e.layers.filter((l) => keep.layers?.includes(l.id));
     const alpha = (keep.opacity ? g.opacity : 1) * (replaced ? g.replaceOpacity : 1);
     const colourOnly = !g.map && !replaced;
+    const tintOn = tintActive(g.tint) && keep.colorize !== false;
+    const tint = tintOn ? { h: tintHs(g.tint)[0], s: tintHs(g.tint)[1], amount: g.tint.amount } : null;
 
     // --- the image ---
     let textureIndex = g.map?.userData.gltfTexture;
     const base = replaced ? g.replace.texture.image : g.map?.image;
-    if ((base && (replaced || recolour)) || layers.length) {
+    if ((base && (replaced || recolour || tint)) || layers.length) {
       const canvas = layers.length
         ? bakeLayered({
             base,
             hsl: colourOnly ? null : hsl,
+            tint: colourOnly ? null : tint,
             max: maxSize,
             layers: layers.map((l) => ({ image: l.layer.texture.image, mask: l.mask?.texture.image, opacity: l.opacity })),
           })
-        : bakeImage(base, hsl, maxSize);
+        : bakeImage(base, hsl, maxSize, tint);
       const png = await canvasPng(canvas);
       json.images.push({ bufferView: writer.addView(png), mimeType: 'image/png', name: keep.name || `${g.label} (ChameleonVRM)` });
       const image = json.images.length - 1;
@@ -156,9 +160,13 @@ async function bakeTextures({ json, writer, textures, isVrm0, notes, options }) 
       const pbr = (m.pbrMetallicRoughness ??= {});
       const f = (pbr.baseColorFactor ??= [1, 1, 1, 1]);
       // colour-only materials: shift the colour itself
-      if (recolour && !g.map && !replaced) {
+      if ((recolour || (tintOn && colourOnly)) && !g.map && !replaced) {
         const c = new THREE.Color().setRGB(f[0], f[1], f[2], THREE.LinearSRGBColorSpace);
-        recolorColor(c, hsl);
+        const grade = (x) => {
+          if (recolour) recolorColor(x, hsl);
+          if (tintOn) colorizeColor(x, g.tint);
+        };
+        grade(c);
         f[0] = c.r;
         f[1] = c.g;
         f[2] = c.b;
@@ -167,7 +175,7 @@ async function bakeTextures({ json, writer, textures, isVrm0, notes, options }) 
         const mt = m.extensions?.VRMC_materials_mtoon;
         if (mt?.shadeColorFactor) {
           const s = new THREE.Color().setRGB(...mt.shadeColorFactor, THREE.LinearSRGBColorSpace);
-          recolorColor(s, hsl);
+          grade(s);
           mt.shadeColorFactor = [s.r, s.g, s.b];
         }
       }

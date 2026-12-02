@@ -114,6 +114,7 @@ function makeFlat(original) {
     uRes: { value: screenSize },
     uBaseAlpha: { value: 1 }, // opacity of a replacement texture
     uHsl: { value: new THREE.Vector3(0, 1, 0) }, // per-texture recolour: hue (radians), saturation x, lightness +/-
+    uTint: { value: new THREE.Vector3(0, 0, 0) }, // colorize: hue 0..1, saturation 0..1, amount (0 = off)
   };
   for (let i = 0; i < MAX_LAYERS; i++) {
     fx[`uLayer${i}`] = { value: whiteTexture() };
@@ -137,7 +138,17 @@ function makeFlat(original) {
       const decls = range
         .map((i) => `uniform sampler2D uLayer${i}; uniform sampler2D uMask${i}; uniform float uOn${i}; uniform float uMode${i}; uniform float uHasMask${i}; uniform float uAlpha${i};`)
         .join('\n');
-      common += `\nuniform vec2 uRes;\nuniform float uBaseAlpha;\nuniform vec3 uHsl;
+      common += `\nuniform vec2 uRes;\nuniform float uBaseAlpha;\nuniform vec3 uHsl;\nuniform vec3 uTint;
+vec3 colorize( vec3 c ) {
+  // Hue and saturation from the tint, lightness from the texture. Lightness is judged in roughly sRGB (sqrt),
+  // and HSL to RGB uses the branch-free form, so this stays a handful of cheap maths per pixel.
+  vec3 g = sqrt( c );
+  float l = ( max( max( g.r, g.g ), g.b ) + min( min( g.r, g.g ), g.b ) ) * 0.5;
+  vec3 k = mod( vec3( 0.0, 8.0, 4.0 ) + uTint.x * 12.0, 12.0 );
+  float a = uTint.y * min( l, 1.0 - l );
+  vec3 t = l - a * clamp( min( k - 3.0, 9.0 - k ), -1.0, 1.0 );
+  return mix( c, t * t, uTint.z );
+}
 vec3 recolor( vec3 c ) {
   float cs = cos( uHsl.x ), sn = sin( uHsl.x );
   vec3 k = vec3( 0.57735026 );
@@ -164,6 +175,7 @@ vec3 recolor( vec3 c ) {
         '#include <map_fragment>',
         `vec4 baseS = texture2D( map, vMapUv );
          vec3 col = ( uHsl.x != 0.0 || uHsl.y != 1.0 || uHsl.z != 0.0 ) ? recolor( baseS.rgb ) : baseS.rgb;
+         if ( uTint.z > 0.0 ) col = colorize( col );
          // gl_FragCoord has y up; layers are stored with v down, so flip it for screen mode.
          vec2 screenUv = vec2( gl_FragCoord.x / uRes.x, 1.0 - gl_FragCoord.y / uRes.y );
          ${blend}
@@ -173,7 +185,7 @@ vec3 recolor( vec3 c ) {
     }
     shader.fragmentShader = frag.replace('#include <common>', `#include <common>\n${common}`);
   };
-  m.customProgramCacheKey = () => (m.map ? 'flat-fx-v6' : 'flat-plain-v2');
+  m.customProgramCacheKey = () => (m.map ? 'flat-fx-v7' : 'flat-plain-v2');
   return m;
 }
 

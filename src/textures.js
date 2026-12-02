@@ -32,6 +32,27 @@ export function recolorColor(c, v) {
   c.setHSL(((hsl.h + v.h / 360) % 1 + 1) % 1, Math.min(1, hsl.s * v.s), v.l > 0 ? l + (1 - l) * v.l : l * (1 + v.l), THREE.SRGBColorSpace);
 }
 
+/** "Colorize": take hue and saturation from a colour, keep the texture's own lightness and detail. */
+export const newTint = () => ({ on: false, color: '#ff5a9e', amount: 1 });
+export const tintActive = (t) => !!t?.on && t.amount > 0;
+const cleanTint = (v) => ({ on: !!v?.on, color: /^#[0-9a-f]{6}$/i.test(v?.color) ? v.color : '#ff5a9e', amount: num(v?.amount, 0, 1, 1) });
+const tintTmp = new THREE.Color();
+const tintHsl = {};
+/** [hue 0..1, saturation 0..1] of the tint colour, judged in sRGB like the shader does. */
+export function tintHs(t) {
+  tintTmp.set(t.color);
+  tintTmp.getHSL(tintHsl, THREE.SRGBColorSpace);
+  return [tintHsl.h, tintHsl.s];
+}
+/** The same colorize as the shader, for colour-only materials (which have no texture). */
+export function colorizeColor(c, t) {
+  const [h, s] = tintHs(t);
+  const src = c.clone();
+  c.getHSL(hsl, THREE.SRGBColorSpace);
+  c.setHSL(h, s, hsl.l, THREE.SRGBColorSpace);
+  c.lerpColors(src, c, t.amount);
+}
+
 export const newLayer = (id) => ({ id, on: false, mode: 'screen', opacity: 1, speed: 1, layer: null, mask: null });
 /** Storage name of a file slot. Layer 0 keeps the original names ('layer', 'mask') so older saves still load. */
 const slotName = (layer, kind) => (kind === 'replace' ? 'replace' : layer.id === 0 ? kind : `${kind}${layer.id}`);
@@ -82,6 +103,7 @@ export class TextureManager {
             opacity: 1,
             replaceOpacity: 1,
             hsl: newHsl(),
+            tint: newTint(),
             replaceSpeed: 1,
             replace: null,
             layers: [newLayer(0)],
@@ -138,12 +160,13 @@ export class TextureManager {
       const state = {};
       for (const g of this.groups) {
         const custom = g.layers.length > 1 || g.layers[0].id !== 0 || g.layers.some((l) => l.on || l.mode !== 'screen' || l.opacity !== 1 || l.speed !== 1);
-        if (g.hidden || g.opacity !== 1 || g.replaceOpacity !== 1 || g.replaceSpeed !== 1 || hslActive(g.hsl) || custom) {
+        if (g.hidden || g.opacity !== 1 || g.replaceOpacity !== 1 || g.replaceSpeed !== 1 || hslActive(g.hsl) || tintActive(g.tint) || custom) {
           state[g.key] = {
             hidden: g.hidden,
             opacity: g.opacity,
             replaceOpacity: g.replaceOpacity,
             hsl: { ...g.hsl },
+            tint: { ...g.tint },
             replaceSpeed: g.replaceSpeed,
             nextId: g.nextId,
             layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, opacity: l.opacity, speed: l.speed })),
@@ -166,6 +189,7 @@ export class TextureManager {
       opacity: g.opacity,
       replaceOpacity: g.replaceOpacity,
       hsl: { ...g.hsl },
+      tint: { ...g.tint },
       replaceSpeed: g.replaceSpeed,
       nextId: g.nextId,
       replace: g.replace?.file ?? null,
@@ -198,6 +222,7 @@ export class TextureManager {
       g.opacity = s.opacity;
       g.replaceOpacity = s.replaceOpacity;
       g.hsl = { ...s.hsl };
+      g.tint = { ...s.tint };
       g.replaceSpeed = s.replaceSpeed;
       g.nextId = s.nextId;
       const old = g.layers;
@@ -249,6 +274,7 @@ export class TextureManager {
         g.opacity = unit(s.opacity);
         g.replaceOpacity = unit(s.replaceOpacity);
         g.hsl = cleanHsl(s.hsl);
+        g.tint = cleanTint(s.tint);
         g.replaceSpeed = num(s.replaceSpeed, 0, 4, 1);
         // Older saves had a single effect: on / mode / effectOpacity.
         const saved = Array.isArray(s.layers) && s.layers.length ? s.layers : [{ id: 0, on: s.on, mode: s.mode, opacity: s.effectOpacity }];
@@ -318,9 +344,12 @@ export class TextureManager {
       if (viaColor) {
         m.color.copy(o.color);
         if (hslActive(g.hsl)) recolorColor(m.color, g.hsl);
+        if (tintActive(g.tint)) colorizeColor(m.color, g.tint);
       }
 
       const fx = m.userData.fx;
+      if (!viaColor && tintActive(g.tint)) fx.uTint.value.set(...tintHs(g.tint), g.tint.amount);
+      else fx.uTint.value.set(0, 0, 0);
       if (viaColor) fx.uHsl.value.set(0, 1, 0);
       else fx.uHsl.value.set((g.hsl.h * Math.PI) / 180, g.hsl.s, g.hsl.l);
       fx.uBaseAlpha.value = g.replace ? g.replaceOpacity : 1;
@@ -370,6 +399,16 @@ export class TextureManager {
     if (which === 'replace') g.replaceOpacity = unit(value);
     else if (which === 'effect') layer.opacity = unit(value);
     else g.opacity = unit(value);
+    this.apply(g);
+    if (commit) {
+      this.save();
+      this.emit();
+    }
+  }
+
+  /** Colorize a texture: patch is any of { on, color: '#rrggbb', amount: 0..1 }. */
+  setTint(g, patch, commit = true) {
+    g.tint = cleanTint({ ...g.tint, ...patch });
     this.apply(g);
     if (commit) {
       this.save();
@@ -483,6 +522,7 @@ export class TextureManager {
     g.opacity = 1;
     g.replaceOpacity = 1;
     g.hsl = newHsl();
+    g.tint = newTint();
     g.replaceSpeed = 1;
     this.apply(g);
     this.save();
@@ -534,6 +574,7 @@ export class TextureManager {
       if (typeof t.opacity === 'number') g.opacity = unit(t.opacity);
       if (typeof t.replaceOpacity === 'number') g.replaceOpacity = unit(t.replaceOpacity);
       if (t.hsl) g.hsl = cleanHsl(t.hsl);
+      if (t.tint) g.tint = cleanTint(t.tint);
       if (typeof t.replaceSpeed === 'number') g.replaceSpeed = num(t.replaceSpeed, 0, 4, 1);
       if (t.replace && !(await load(g, 'replace', t.replace))) return;
 
@@ -591,6 +632,7 @@ export class TextureManager {
       if (g.replaceOpacity !== 1) t.replaceOpacity = r2(g.replaceOpacity);
       if (g.replaceSpeed !== 1) t.replaceSpeed = r2(g.replaceSpeed);
       if (hslActive(g.hsl)) t.hsl = { h: Math.round(g.hsl.h), s: r2(g.hsl.s), l: r2(g.hsl.l) };
+      if (tintActive(g.tint)) t.tint = { on: true, color: g.tint.color, amount: r2(g.tint.amount) };
       if (g.replace) {
         const path = await grab(g, 'replace');
         if (path) t.replace = path;

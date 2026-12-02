@@ -352,7 +352,7 @@ async function showAvatar(file, item) {
     needThumb = hasThumb(item) ? 0 : 100; // a preview picture is taken a moment after loading
 
     const em = vrm.expressionManager;
-    const eyeMode = vrm.lookAt?.applier?.type ?? 'none';
+    const eyeMode = vrm.lookAt?.applier?.constructor?.type ?? 'none';
     const missing = ['blink', 'aa', 'lookUp', 'lookLeft'].filter((n) => !em?.getExpression(n));
     toast(
       `Loaded (VRM ${vrm.meta?.metaVersion ?? '?'}). Eyes: ${eyeMode}` +
@@ -691,6 +691,19 @@ gain.value = settings.torsoGain;
 gain.addEventListener('input', () => { settings.torsoGain = +gain.value; });
 gain.addEventListener('change', persist);
 
+// Eye and mouth limits: plain sliders bound straight to the settings
+for (const [id, key] of [['eyeGain', 'eyeGain'], ['mouthMax', 'mouthMax'], ['limA', 'limA'], ['limI', 'limI'], ['limU', 'limU'], ['limE', 'limE'], ['limO', 'limO']]) {
+  const el = $(id);
+  el.value = settings[key];
+  el.addEventListener('input', () => { settings[key] = +el.value; });
+  el.addEventListener('change', persist);
+}
+$('mouthBlend').checked = settings.mouthBlend;
+$('mouthBlend').addEventListener('change', (e) => {
+  settings.mouthBlend = e.target.checked;
+  tracker?.setExpressions(settings.expressions);
+  persist();
+});
 const steady = $('steady');
 steady.value = settings.steady;
 steady.addEventListener('input', () => { settings.steady = +steady.value; });

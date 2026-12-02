@@ -109,6 +109,24 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
       h('button', { type: 'button', class: 'reset', disabled: !dirty, onclick: () => manager.setHsl(g, { h: 0, s: 1, l: 0 }) }, 'Reset colour'));
   }
 
+  /** Colorize: hue and saturation from a colour, the texture keeps its own lightness. */
+  function tintGroup(g) {
+    const pick = h('input', { type: 'color', value: g.tint.color, 'aria-label': `Colorize colour of ${g.label}` });
+    pick.addEventListener('input', () => manager.setTint(g, { color: pick.value }, false));
+    pick.addEventListener('change', () => manager.setTint(g, { color: pick.value }, true));
+    const on = h('input', { type: 'checkbox', checked: g.tint.on, 'aria-label': `Colorize ${g.label}` });
+    on.addEventListener('change', () => manager.setTint(g, { on: on.checked }));
+    return h('div', { class: 'grp' }, h('h4', {}, 'Colorize'),
+      h('label', { class: 'chk' }, on, ' Keep the texture\'s light and dark, take the colour below'),
+      h('label', {}, 'Colour ', pick),
+      sliderRow('Amount', {
+        min: 0, max: 100, step: 1, value: Math.round(g.tint.amount * 100), unit: '%', disabled: !g.tint.on,
+        aria: `Colorize amount of ${g.label}`,
+        onInput: (v) => manager.setTint(g, { amount: v / 100 }, false),
+        onCommit: (v) => manager.setTint(g, { amount: v / 100 }, true),
+      }));
+  }
+
   /** One effect layer. Position 0 is the bottom of the stack (just above the texture). */
   function layerCard(g, l, i) {
     const n = g.layers.length;
@@ -154,6 +172,7 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
       { class: 'tx-body' },
       h('div', { class: 'grp' }, h('h4', {}, 'Whole texture transparency'), opacityRow(g)),
       hslGroup(g),
+      tintGroup(g),
       h('div', { class: 'grp' }, h('h4', {}, 'Replace texture'), fileRow(g, 'Image / animation', g.replace, 'replace'), opacityRow(g, 'replace', !g.replace), speedRow(g, 'replace', g.replace)),
       h(
         'div',

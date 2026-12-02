@@ -34,6 +34,15 @@ export const settings = {
   flipEyeY: false,   // eyes look the wrong way vertically
   headDamp: 0.7,     // how much head rotation reaches the neck
   smoothing: 0.45,   // higher = snappier, lower = smoother
+  eyeGain: 2,        // how far the eyes travel for a given pupil movement (webcam pupils barely move)
+  mouthBlend: true,  // mouth from MediaPipe's face blendshapes (jawOpen, mouthFunnel ...) instead of landmark ratios
+  handWorld: true,   // fingers from MediaPipe's metric (world) hand landmarks instead of the stretched image ones
+  mouthMax: 1,       // overall cap on the A/I/U/E/O shapes (1 = full), so wide mouths don't poke through the mesh
+  limA: 1,           // per-vowel caps
+  limI: 1,
+  limU: 1,
+  limE: 1,
+  limO: 1,
   steady: 0.6,       // 0 = raw, 1 = rock steady: damps the tiny tracker noise that jitters a still pose
   perf: 'auto',      // auto | quality | balanced | fast
   physics: true,     // hair/cloth spring bones
@@ -109,12 +118,41 @@ async function createTask(Task, fileset, key, extra = {}) {
 // ---------------------------------------------------------------------------
 // Tracker: face every frame, pose and hands alternate frames to spare old GPUs.
 // ---------------------------------------------------------------------------
+/**
+ * A, I, U, E, O (0..1) from MediaPipe's face blendshapes. The jaw says how open the mouth is, funnel / pucker say how
+ * round it is, and smile / stretch say how wide it is: A = open and neutral, O = open and round, U = closed and round,
+ * E = open and wide, I = closed and wide. Much closer to what the mouth is doing than Kalidokit's landmark ratios.
+ */
+export function vowelsFromBlend(m) {
+  const g = (n) => m[n] ?? 0;
+  const c = (v) => Math.min(1, Math.max(0, v));
+  const jaw = c(g('jawOpen') / 0.6); // 0.6 is about as wide as people open in front of a webcam
+  const funnel = c(g('mouthFunnel') / 0.6);
+  const pucker = c(g('mouthPucker') / 0.7);
+  const wide = c(Math.max((g('mouthSmileLeft') + g('mouthSmileRight')) / 2, (g('mouthStretchLeft') + g('mouthStretchRight')) / 2) / 0.6);
+  const round = Math.max(funnel, pucker);
+  let A = jaw * (1 - 0.7 * round) * (1 - 0.8 * wide);
+  let O = funnel * (0.3 + 0.7 * jaw);
+  let U = pucker * (1 - 0.6 * jaw);
+  let E = wide * jaw;
+  let I = wide * (1 - jaw);
+  const total = A + I + U + E + O;
+  if (total > 1) {
+    A /= total;
+    I /= total;
+    U /= total;
+    E /= total;
+    O /= total;
+  }
+  return { A, I, U, E, O };
+}
+
 export class Tracker {
   static async create() {
     const fileset = await FilesetResolver.forVisionTasks('./mediapipe/wasm');
     const face = await createTask(FaceLandmarker, fileset, 'face', {
       numFaces: 1,
-      outputFaceBlendshapes: settings.expressions, // used only for emotion detection
+      outputFaceBlendshapes: settings.expressions || settings.mouthBlend, // emotions and the mouth use them
       outputFacialTransformationMatrixes: false,
     });
     return new Tracker(fileset, face);
@@ -159,8 +197,9 @@ export class Tracker {
   setLevel(level) {
     if (PERF[level]) this.level = level;
   }
+  /** Call after changing settings.expressions or settings.mouthBlend. */
   setExpressions(on) {
-    this.faceLm.setOptions({ outputFaceBlendshapes: !!on });
+    this.faceLm.setOptions({ outputFaceBlendshapes: !!(on || settings.mouthBlend) });
     if (!on) this.blend = null;
   }
 
@@ -181,10 +220,16 @@ export class Tracker {
       timed('face', () => {
         const res = this.faceLm.detectForVideo(video, ts);
         const fl = res.faceLandmarks?.[0];
+        const allCats = res.faceBlendshapes?.[0]?.categories;
         if (fl) {
           const rig = Kalidokit.Face.solve(fl, { runtime: 'mediapipe', video, smoothBlink: true });
           if (rig) {
             rig.eye = Kalidokit.Face.stabilizeBlink(rig.eye, rig.head.y);
+            if (settings.mouthBlend && allCats) {
+              const m = {};
+              for (const c of allCats) m[c.categoryName] = c.score;
+              rig.mouth.shape = vowelsFromBlend(m);
+            }
             this.face = rig;
             this.faceAt = ts;
           }
@@ -228,7 +273,10 @@ export class Tracker {
       timed('hands', () => {
         const r = this.handLm.detectForVideo(video, ts);
         const out = { Left: null, Right: null };
-        r.landmarks?.forEach((lm, i) => {
+        // The metric (world) landmarks have the same scale on every axis. The image ones are stretched by the video's
+        // aspect ratio, which bends the finger angles, so they are only the fallback.
+        const pts = settings.handWorld && r.worldLandmarks?.length === r.landmarks?.length ? r.worldLandmarks : r.landmarks;
+        pts?.forEach((lm, i) => {
           // MediaPipe labels assume a mirrored selfie image; our frames are not mirrored, so invert.
           const label = r.handedness?.[i]?.[0]?.categoryName === 'Left' ? 'Right' : 'Left';
           const side = settings.swapHands ? (label === 'Left' ? 'Right' : 'Left') : label;
@@ -328,8 +376,25 @@ function relaxBone(vrm, name, t) {
 /** rot - base (per axis); used to cancel a calibrated camera angle. */
 const minus = (r, b) => (b ? { x: (r.x ?? 0) - b.x, y: (r.y ?? 0) - b.y, z: (r.z ?? 0) - b.z } : r);
 
+const lookNames = new WeakMap(); // expression manager -> { lookUp: actual name, ... }
+/** The model's real name for a look expression: "lookUp", "LookUp", "look_up", "eyeLookUp" ... all count. */
+function lookName(em, name) {
+  let map = lookNames.get(em);
+  if (!map) {
+    map = {};
+    const norm = (s) => s.toLowerCase().replace(/[^a-z]/g, '').replace(/^eye/, '');
+    const all = Object.keys(em.expressionMap ?? {});
+    for (const want of ['lookUp', 'lookDown', 'lookLeft', 'lookRight']) {
+      map[want] = em.getExpression(want) ? want : all.find((n) => norm(n) === want.toLowerCase());
+    }
+    lookNames.set(em, map);
+  }
+  return map[name];
+}
+
 function setExpr(em, name, target, t, filter = true) {
-  if (!em.getExpression(name)) return;
+  if (name.startsWith('look')) name = lookName(em, name);
+  if (!name || !em.getExpression(name)) return;
   const raw = clamp(target, 0, 1);
   const v = filter ? clamp(filterFor(em, name, 1).filter(raw, performance.now()), 0, 1) : raw;
   em.setValue(name, lerp(em.getValue(name) ?? 0, v, t));
@@ -363,42 +428,60 @@ export function applyFaceRig(vrm, rig) {
 
   // Mouth. VRM 0.x A/I/U/E/O are exposed as aa/ih/ou/ee/oh.
   const s = rig.mouth.shape;
-  setExpr(em, 'aa', s.A, t);
-  setExpr(em, 'ih', s.I, t);
-  setExpr(em, 'ou', s.U, t);
-  setExpr(em, 'ee', s.E, t);
-  setExpr(em, 'oh', s.O, t);
+  const cap = settings.mouthMax;
+  setExpr(em, 'aa', s.A * settings.limA * cap, t);
+  setExpr(em, 'ih', s.I * settings.limI * cap, t);
+  setExpr(em, 'ou', s.U * settings.limU * cap, t);
+  setExpr(em, 'ee', s.E * settings.limE * cap, t);
+  setExpr(em, 'oh', s.O * settings.limO * cap, t);
 
-  // Eyes via three-vrm look-at angles -> lookUp/Down/Left/Right expressions
-  // (yaw<0 -> lookRight, pitch<0 -> lookUp). No eye bones are rotated.
+  // Eyes. The lookUp / lookDown / lookLeft / lookRight expressions are always driven, so shape keys bound to them
+  // (special eye deformations, for example) play whether or not the model also has eye bones. Models with eye bones
+  // additionally have those bones turned through three-vrm's look-at (yaw / pitch, in degrees).
   const look = vrm.lookAt;
-  if (look) {
+  const mx = settings.mirror ? 1 : -1;
+  const pb = settings.pupilBase;
+  const gain = settings.eyeGain;
+  const nx = clamp(clamp(rig.pupil.x - (pb?.x ?? 0), -1, 1) * mx * (settings.flipEyeX ? -1 : 1) * gain, -1, 1); // + = looks right
+  const ny = clamp(clamp(rig.pupil.y - (pb?.y ?? 0), -1, 1) * (settings.flipEyeY ? -1 : 1) * gain, -1, 1); // + = looks up
+  if (usesEyeBones(vrm)) {
     const a = look.applier;
     const maxYaw = a?.rangeMapHorizontalOuter?.inputMaxValue ?? 30;
     const maxUp = a?.rangeMapVerticalUp?.inputMaxValue ?? 20;
     const maxDown = a?.rangeMapVerticalDown?.inputMaxValue ?? 20;
-
-    const mx = settings.mirror ? 1 : -1;
-    const pb = settings.pupilBase;
-    const px = clamp(rig.pupil.x - (pb?.x ?? 0), -1, 1) * mx * (settings.flipEyeX ? -1 : 1);
-    const py = clamp(rig.pupil.y - (pb?.y ?? 0), -1, 1) * (settings.flipEyeY ? -1 : 1);
-
-    const ty = -px * maxYaw;
-    const tp = py > 0 ? -py * maxUp : -py * maxDown;
+    const ty = -nx * maxYaw;
+    const tp = ny > 0 ? -ny * maxUp : -ny * maxDown;
     // Pupil position is the noisiest signal; these are in degrees.
     const now = performance.now();
     look.yaw = lerp(look.yaw, filterFor(look, 'yaw', 57).filter(ty, now), t);
     look.pitch = lerp(look.pitch, filterFor(look, 'pitch', 57).filter(tp, now), t);
   }
+  setExpr(em, 'lookRight', Math.max(nx, 0), t);
+  setExpr(em, 'lookLeft', Math.max(-nx, 0), t);
+  setExpr(em, 'lookUp', Math.max(ny, 0), t);
+  setExpr(em, 'lookDown', Math.max(-ny, 0), t);
+}
+
+/** True when three-vrm's bone look-at has eye bones to turn. */
+function usesEyeBones(vrm) {
+  const look = vrm.lookAt;
+  if (!look) return false;
+  const bone = look.applier?.constructor?.type === 'bone';
+  return bone && !!(vrm.humanoid?.getNormalizedBoneNode('leftEye') || vrm.humanoid?.getNormalizedBoneNode('rightEye'));
 }
 
 export function relaxFace(vrm) {
   if (!vrm) return;
   relaxBone(vrm, 'neck', 0.05);
   relaxBone(vrm, 'head', 0.05);
-  if (vrm.lookAt) {
+  if (usesEyeBones(vrm)) {
     vrm.lookAt.yaw = lerp(vrm.lookAt.yaw, 0, 0.1);
     vrm.lookAt.pitch = lerp(vrm.lookAt.pitch, 0, 0.1);
+  }
+  const em = vrm.expressionManager;
+  for (const w of ['lookUp', 'lookDown', 'lookLeft', 'lookRight']) {
+    const n = em && lookName(em, w);
+    if (n) em.setValue(n, lerp(em.getValue(n) ?? 0, 0, 0.1));
   }
 }
 

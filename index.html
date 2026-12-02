@@ -6,7 +6,25 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
-    <title>ChameleonVRM</title>
+    <title>ChameleonVRM — Live Textures, Props &amp; Tracking in Your Browser</title>
+    <meta name="description" content="Customize your VRM on the fly and export with your edits intact. Features animated texture layers, instant texture swaps, bone-attached props, and upper-body &amp; finger tracking." />
+    <link rel="canonical" href="https://ainthony.github.io/ChameleonVRM/" />
+    <meta name="theme-color" content="#16764e" />
+    <!-- Link preview (Discord, Slack, Facebook, X ...): the picture is public/preview.gif, 640 x 360 -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="ChameleonVRM" />
+    <meta property="og:url" content="https://ainthony.github.io/ChameleonVRM/" />
+    <meta property="og:title" content="ChameleonVRM — Live Textures, Props &amp; Tracking in Your Browser" />
+    <meta property="og:description" content="Customize your VRM on the fly and export with your edits intact. Features animated texture layers, instant texture swaps, bone-attached props, and upper-body &amp; finger tracking." />
+    <meta property="og:image" content="https://ainthony.github.io/ChameleonVRM/preview.gif" />
+    <meta property="og:image:type" content="image/gif" />
+    <meta property="og:image:width" content="640" />
+    <meta property="og:image:height" content="360" />
+    <meta property="og:image:alt" content="ChameleonVRM: live texture layers, texture swaps, props on any bone, upper-body and finger tracking" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="ChameleonVRM — Live Textures, Props &amp; Tracking in Your Browser" />
+    <meta name="twitter:description" content="Customize your VRM on the fly and export with your edits intact. Features animated texture layers, instant texture swaps, bone-attached props, and upper-body &amp; finger tracking." />
+    <meta name="twitter:image" content="https://ainthony.github.io/ChameleonVRM/preview.gif" />
     <!-- Website icon: put your image in the "public" folder and type its file name in both lines below. -->
     <link rel="icon" href="/icon.png" />
     <link rel="apple-touch-icon" href="/icon.png" />
@@ -59,7 +77,20 @@
           <label class="chk"><input id="hands" type="checkbox" /> Fingers (heavier)</label>
           <label>Upper-body movement <input id="torsoGain" type="range" min="0" max="3" step="0.05" /></label>
           <label class="chk" title="Show the reminder about what a .vrm export contains"><input id="show-export-note" type="checkbox" /> Remind me what Export as .vrm includes</label>
+          <label title="How far the eyes move for a given pupil movement. Raise it if the eyes barely move.">Eye movement <input id="eyeGain" type="range" min="0.5" max="4" step="0.1" /></label>
           <label title="Higher removes the tiny shakes when you sit still. Lower reacts faster.">Steadiness <input id="steady" type="range" min="0" max="1" step="0.05" /></label>
+        </fieldset>
+
+        <fieldset>
+          <legend>Mouth limit</legend>
+          <p class="note">Lower these if the mouth shapes poke through the mesh. 100% is the full blendshape.</p>
+          <label class="chk"><input id="mouthBlend" type="checkbox" /> Read the mouth from face blendshapes (more accurate)</label>
+          <label>All vowels <input id="mouthMax" type="range" min="0" max="1" step="0.05" /></label>
+          <label>A <input id="limA" type="range" min="0" max="1" step="0.05" /></label>
+          <label>I <input id="limI" type="range" min="0" max="1" step="0.05" /></label>
+          <label>U <input id="limU" type="range" min="0" max="1" step="0.05" /></label>
+          <label>E <input id="limE" type="range" min="0" max="1" step="0.05" /></label>
+          <label>O <input id="limO" type="range" min="0" max="1" step="0.05" /></label>
         </fieldset>
 
         <fieldset>
