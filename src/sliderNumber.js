@@ -62,5 +62,5 @@ const UNITS = { 'view-yaw': '°', 'view-pitch': '°', 'view-zoom': '×', torsoGa
 
 /** Add the typing box to every slider written in index.html. */
 export function enhanceSliders(root = document) {
-  root.querySelectorAll('input[type="range"]').forEach((s) => wrapSlider(s, UNITS[s.id] ?? ''));
+  root.querySelectorAll('input[type="range"]:not(.dual-in)').forEach((s) => wrapSlider(s, UNITS[s.id] ?? ''));
 }

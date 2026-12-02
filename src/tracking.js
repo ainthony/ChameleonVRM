@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import * as Kalidokit from 'kalidokit';
+import { solveArm, solveFingers, handTarget } from './limbs.js';
 import {
   FilesetResolver,
   FaceLandmarker,
@@ -8,28 +9,34 @@ import {
 } from '@mediapipe/tasks-vision';
 
 const HOSTED = 'https://storage.googleapis.com/mediapipe-models';
+// Resolve static assets against Vite's configured base path. Relative './...' URLs can
+// break when the app is hosted below a sub-path or opened from a nested route.
+const APP_BASE = new URL(import.meta.env.BASE_URL || '/', document.baseURI);
+const appAsset = (path) => new URL(path.replace(/^\//, ''), APP_BASE).href;
+const TASKS_VISION_VERSION = '0.10.35';
+const WASM_CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${TASKS_VISION_VERSION}/wasm`;
 const MODELS = {
   face: {
-    local: './models/face_landmarker.task',
+    local: appAsset('models/face_landmarker.task'),
     hosted: `${HOSTED}/face_landmarker/face_landmarker/float16/1/face_landmarker.task`,
   },
   pose: {
-    local: './models/pose_landmarker_lite.task',
+    local: appAsset('models/pose_landmarker_lite.task'),
     hosted: `${HOSTED}/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task`,
   },
   hand: {
-    local: './models/hand_landmarker.task',
+    local: appAsset('models/hand_landmarker.task'),
     hosted: `${HOSTED}/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`,
   },
 };
 
 export const settings = {
   body: true,        // upper-body tracking (shoulders lean/twist the torso)
-  arms: false,       // also track arms (needs elbows/wrists in frame)
-  hands: false,      // finger tracking (heavier)
+  arms: true,        // also track arms
+  arms3d: true,      // aim arm and finger bones at 3D directions; reach from the hand when the elbow is out of frame
+  hands: false,      // arm and finger tracking (loads the hand model)
   mirror: false,     // swap left/right (true mirror view)
   swapBlink: false,  // swap which eye blinks
-  swapHands: false,  // swap left/right hand labels
   flipEyeX: false,   // eyes look the wrong way horizontally
   flipEyeY: false,   // eyes look the wrong way vertically
   headDamp: 0.7,     // how much head rotation reaches the neck
@@ -43,6 +50,12 @@ export const settings = {
   limU: 1,
   limE: 1,
   limO: 1,
+  mouthDead: 0.08,   // neutral hold: shapes weaker than this count as a still mouth (0 = follow everything)
+  minA: 0,           // per-vowel floors: the lowest value a shape takes while the mouth is moving
+  minI: 0,
+  minU: 0,
+  minE: 0,
+  minO: 0,
   steady: 0.6,       // 0 = raw, 1 = rock steady: damps the tiny tracker noise that jitters a still pose
   perf: 'auto',      // auto | quality | balanced | fast
   physics: true,     // hair/cloth spring bones
@@ -110,9 +123,10 @@ async function createTask(Task, fileset, key, extra = {}) {
       return task;
     } catch (err) {
       lastError = err;
+      console.warn(`[tracking] ${key} model attempt failed (${delegate}, ${path})`, err);
     }
   }
-  throw lastError ?? new Error(`Could not start ${key} tracking.`);
+  throw new Error(`Could not load the ${key} tracking model. Check the local /models files or allow access to Google's MediaPipe model host. Last error: ${lastError?.message ?? 'unknown error'}`, { cause: lastError });
 }
 
 // ---------------------------------------------------------------------------
@@ -149,7 +163,23 @@ export function vowelsFromBlend(m) {
 
 export class Tracker {
   static async create() {
-    const fileset = await FilesetResolver.forVisionTasks('./mediapipe/wasm');
+    let fileset;
+    let runtimeError;
+    // Use the self-hosted WASM first. If an incomplete install or stale public copy
+    // prevents it from loading, retry with the matching official MediaPipe runtime.
+    for (const wasmRoot of [appAsset('mediapipe/wasm/'), WASM_CDN]) {
+      try {
+        fileset = await FilesetResolver.forVisionTasks(wasmRoot);
+        console.info(`[tracking] MediaPipe runtime ready (${wasmRoot})`);
+        break;
+      } catch (err) {
+        runtimeError = err;
+        console.warn(`[tracking] MediaPipe runtime failed (${wasmRoot})`, err);
+      }
+    }
+    if (!fileset) {
+      throw new Error(`MediaPipe runtime could not load. Check public/mediapipe/wasm or allow access to jsDelivr. Last error: ${runtimeError?.message ?? 'unknown error'}`, { cause: runtimeError });
+    }
     const face = await createTask(FaceLandmarker, fileset, 'face', {
       numFaces: 1,
       outputFaceBlendshapes: settings.expressions || settings.mouthBlend, // emotions and the mouth use them
@@ -256,6 +286,9 @@ export class Tracker {
         const avg = (...i) => i.reduce((s, k) => s + (lm[k].visibility ?? 0), 0) / i.length;
         this.pose = {
           rig,
+          world,
+          lm,
+          size: { w: video.videoWidth || 1280, h: video.videoHeight || 720 },
           vis: {
             // pose landmark indices: 11/12 shoulders, 13/14 elbows, 15/16 wrists, 23/24 hips
             Left: avg(11, 13, 15) > 0.5,
@@ -276,16 +309,41 @@ export class Tracker {
         // The metric (world) landmarks have the same scale on every axis. The image ones are stretched by the video's
         // aspect ratio, which bends the finger angles, so they are only the fallback.
         const pts = settings.handWorld && r.worldLandmarks?.length === r.landmarks?.length ? r.worldLandmarks : r.landmarks;
+        // Which hand is which: MediaPipe's label is unreliable on an unmirrored frame, so when the pose model has a
+        // recent fix, each hand goes to the side whose wrist (or shoulder, if the wrist is out of frame) it is nearest.
+        const sides = this.handSides(r, ts);
         pts?.forEach((lm, i) => {
-          // MediaPipe labels assume a mirrored selfie image; our frames are not mirrored, so invert.
-          const label = r.handedness?.[i]?.[0]?.categoryName === 'Left' ? 'Right' : 'Left';
-          const side = settings.swapHands ? (label === 'Left' ? 'Right' : 'Left') : label;
-          out[side] = Kalidokit.Hand.solve(lm, side);
+          const side = sides[i];
+          out[side] = Kalidokit.Hand.solve(lm, side === 'Left' ? 'Right' : 'Left');
+          out[side].world = r.worldLandmarks?.[i] ?? null; // metric, for the 3D arm and finger solver
+          out[side].img = r.landmarks?.[i] ?? null;
         });
         this.hands = out;
         this.handsAt = ts;
       });
     }
+  }
+
+  /** 'Left' / 'Right' (the person's own side) for each detected hand. */
+  handSides(r, ts) {
+    const n = r.landmarks?.length ?? 0;
+    // MediaPipe labels assume a mirrored selfie image; our frames are not mirrored, so invert.
+    const byLabel = Array.from({ length: n }, (_, i) => {
+      return r.handedness?.[i]?.[0]?.categoryName === 'Left' ? 'Right' : 'Left';
+    });
+    const pose = this.pose;
+    if (!n || !pose?.lm || ts - this.poseAt > 600 || !pose.vis.shoulders) return byLabel;
+    const { lm } = pose;
+    const asp = (pose.size?.w || 16) / (pose.size?.h || 9);
+    const anchor = (side) => {
+      const k = side === 'Left' ? [11, 15] : [12, 16];
+      const p = (lm[k[1]].visibility ?? 0) > 0.5 ? lm[k[1]] : lm[k[0]];
+      return p;
+    };
+    const A = { Left: anchor('Left'), Right: anchor('Right') };
+    const d = (i, side) => Math.hypot((r.landmarks[i][0].x - A[side].x) * asp, r.landmarks[i][0].y - A[side].y);
+    if (n === 1) return [d(0, 'Left') <= d(0, 'Right') ? 'Left' : 'Right'];
+    return d(0, 'Left') + d(1, 'Right') <= d(0, 'Right') + d(1, 'Left') ? ['Left', 'Right'] : ['Right', 'Left'];
   }
 
   close() {
@@ -429,11 +487,19 @@ export function applyFaceRig(vrm, rig) {
   // Mouth. VRM 0.x A/I/U/E/O are exposed as aa/ih/ou/ee/oh.
   const s = rig.mouth.shape;
   const cap = settings.mouthMax;
-  setExpr(em, 'aa', s.A * settings.limA * cap, t);
-  setExpr(em, 'ih', s.I * settings.limI * cap, t);
-  setExpr(em, 'ou', s.U * settings.limU * cap, t);
-  setExpr(em, 'ee', s.E * settings.limE * cap, t);
-  setExpr(em, 'oh', s.O * settings.limO * cap, t);
+  const dead = settings.mouthDead;
+  const vow = (v, lim, min) => {
+    const x = Math.max(0, (v - dead) / (1 - dead)); // below the neutral hold the mouth stays still
+    if (x <= 0) return 0;
+    const hi = lim * cap;
+    const lo = Math.min(min, hi);
+    return lo * Math.min(1, x / 0.1) + x * (hi - lo); // the floor fades in so it doesn't snap on
+  };
+  setExpr(em, 'aa', vow(s.A, settings.limA, settings.minA), t);
+  setExpr(em, 'ih', vow(s.I, settings.limI, settings.minI), t);
+  setExpr(em, 'ou', vow(s.U, settings.limU, settings.minU), t);
+  setExpr(em, 'ee', vow(s.E, settings.limE, settings.minE), t);
+  setExpr(em, 'oh', vow(s.O, settings.limO, settings.minO), t);
 
   // Eyes. The lookUp / lookDown / lookLeft / lookRight expressions are always driven, so shape keys bound to them
   // (special eye deformations, for example) play whether or not the model also has eye bones. Models with eye bones
@@ -470,18 +536,18 @@ function usesEyeBones(vrm) {
   return bone && !!(vrm.humanoid?.getNormalizedBoneNode('leftEye') || vrm.humanoid?.getNormalizedBoneNode('rightEye'));
 }
 
-export function relaxFace(vrm) {
+export function relaxFace(vrm, t = 0.05) {
   if (!vrm) return;
-  relaxBone(vrm, 'neck', 0.05);
-  relaxBone(vrm, 'head', 0.05);
+  relaxBone(vrm, 'neck', t);
+  relaxBone(vrm, 'head', t);
   if (usesEyeBones(vrm)) {
-    vrm.lookAt.yaw = lerp(vrm.lookAt.yaw, 0, 0.1);
-    vrm.lookAt.pitch = lerp(vrm.lookAt.pitch, 0, 0.1);
+    vrm.lookAt.yaw = lerp(vrm.lookAt.yaw, 0, t);
+    vrm.lookAt.pitch = lerp(vrm.lookAt.pitch, 0, t);
   }
   const em = vrm.expressionManager;
   for (const w of ['lookUp', 'lookDown', 'lookLeft', 'lookRight']) {
     const n = em && lookName(em, w);
-    if (n) em.setValue(n, lerp(em.getValue(n) ?? 0, 0, 0.1));
+    if (n) em.setValue(n, lerp(em.getValue(n) ?? 0, 0, t));
   }
 }
 
@@ -501,29 +567,33 @@ function restArm(vrm, side, t) {
 /** Idle posture: arms down, torso upright. Safe to call every frame. */
 export function restBody(vrm, t = 0.12) {
   if (!vrm) return;
+  armsDone.Left = armsDone.Right = null;
   restArm(vrm, 'Left', t);
   restArm(vrm, 'Right', t);
   for (const b of ['hips', 'spine', 'chest', 'upperChest']) relaxBone(vrm, b, t);
 }
 
-export function applyPoseRig(vrm, pose) {
+/** Which sides the 3D solver posed this frame (it also sets the wrist). Reset every frame. */
+const armsDone = { Left: null, Right: null };
+const handOwner = { Left: {}, Right: {} };
+const armState = { Left: {}, Right: {} };
+const smoothVec = (owner, key, v) => {
+  const now = performance.now();
+  v.set(
+    filterFor(owner, `${key}x`, 1).filter(v.x, now),
+    filterFor(owner, `${key}y`, 1).filter(v.y, now),
+    filterFor(owner, `${key}z`, 1).filter(v.z, now)
+  );
+};
+
+export function applyPoseRig(vrm, pose, hands) {
   if (!vrm) return;
+  armsDone.Left = armsDone.Right = null;
   if (!pose) return restBody(vrm);
   const { rig, vis } = pose;
   const t = 0.3;
 
-  for (const side of ['Left', 'Right']) {
-    if (settings.arms && vis[side]) {
-      setBone(vrm, boneFor(`${side}UpperArm`), rig[`${side}UpperArm`], 1, t);
-      setBone(vrm, boneFor(`${side}LowerArm`), rig[`${side}LowerArm`], 1, t);
-      setBone(vrm, boneFor(`${side}Hand`), { x: 0, y: 0, z: rig[`${side}Hand`]?.z ?? 0 }, 1, t);
-    } else {
-      restArm(vrm, side, 0.1);
-    }
-  }
-
-  // Lean/twist comes from the shoulder line alone, so it works with only head and
-  // shoulders in frame. Hips need to be visible too, otherwise they stay put.
+  // Torso first: the arms are aimed in world space, so they need the spine's final lean.
   if (vis.shoulders) {
     const g = settings.torsoGain;
     const spine = minus(rig.Spine, settings.spineBase);
@@ -535,6 +605,28 @@ export function applyPoseRig(vrm, pose) {
   }
   if (vis.torso) setBone(vrm, 'hips', rig.Hips?.rotation, 0.5, t);
   else relaxBone(vrm, 'hips', 0.08);
+
+  for (const side of ['Left', 'Right']) {
+    if (!settings.hands) {
+      restArm(vrm, side, 0.1);
+      continue;
+    }
+    if (settings.arms3d && pose.world) {
+      vrm.scene.updateMatrixWorld(true);
+      const c = { vrm, pose, hand: hands?.[side] ?? null, mirror: !settings.mirror, smooth: smoothVec, t: 0.45, state: armState[side] };
+      const res = solveArm(c, side);
+      if (res) {
+        armsDone[side] = res;
+        continue;
+      }
+    } else if (vis[side]) {
+      setBone(vrm, boneFor(`${side}UpperArm`), rig[`${side}UpperArm`], 1, t);
+      setBone(vrm, boneFor(`${side}LowerArm`), rig[`${side}LowerArm`], 1, t);
+      setBone(vrm, boneFor(`${side}Hand`), { x: 0, y: 0, z: rig[`${side}Hand`]?.z ?? 0 }, 1, t);
+      continue;
+    }
+    restArm(vrm, side, 0.1);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -550,21 +642,33 @@ export function applyHandRigs(vrm, hands, pose) {
   for (const side of ['Left', 'Right']) {
     const h = hands[side];
     if (!h) continue;
-    const wrist = h[`${side}Wrist`];
-    // Wrist twist from the hand model, tilt from the pose model when available.
-    setBone(vrm, boneFor(`${side}Hand`), {
-      x: wrist?.x ?? 0,
-      y: wrist?.y ?? 0,
-      z: pose?.rig?.[`${side}Hand`]?.z ?? wrist?.z ?? 0,
-    }, 1, 0.4);
+    const handled = armsDone[side];
+    const ks = side === 'Left' ? 'Right' : 'Left'; // Kalidokit calls the person's left hand "Right" (it assumes a mirror)
+    if (!handled) {
+      const wrist = h[`${ks}Wrist`];
+      // Wrist twist from the hand model, tilt from the pose model when available.
+      setBone(vrm, boneFor(`${ks}Hand`), {
+        x: wrist?.x ?? 0,
+        y: wrist?.y ?? 0,
+        z: pose?.rig?.[`${ks}Hand`]?.z ?? wrist?.z ?? 0,
+      }, 1, 0.4);
+    }
+
+    if (settings.arms3d && h.world && h.world.length >= 21) {
+      vrm.scene.updateMatrixWorld(true);
+      const c = { vrm, pose, mirror: !settings.mirror, smooth: smoothVec, t: 0.5 };
+      const handQ = handled?.handQ ?? handTarget(c, h, side, handOwner[side]);
+      solveFingers(c, side, h, handQ);
+      continue;
+    }
 
     for (const f of FINGERS) {
       for (const s of SEGMENTS) {
-        setBone(vrm, boneFor(`${side}${f}${s}`), h[`${side}${f}${s}`], 1, 0.4);
+        setBone(vrm, boneFor(`${ks}${f}${s}`), h[`${ks}${f}${s}`], 1, 0.4);
       }
     }
     for (const s of SEGMENTS) {
-      setBone(vrm, boneFor(`${side}Thumb${THUMB[s]}`), h[`${side}Thumb${s}`], 1, 0.4);
+      setBone(vrm, boneFor(`${ks}Thumb${THUMB[s]}`), h[`${ks}Thumb${s}`], 1, 0.4);
     }
   }
 }
@@ -575,6 +679,41 @@ export function relaxHands(vrm, t = 0.15) {
     for (const f of FINGERS) for (const s of SEGMENTS) relaxBone(vrm, boneFor(`${side}${f}${s}`), t);
     for (const s of SEGMENTS) relaxBone(vrm, boneFor(`${side}Thumb${THUMB[s]}`), t);
   }
+}
+
+/** Snap all webcam-driven bones and expression channels to the app's neutral resting pose. */
+export function resetTrackedPose(vrm) {
+  if (!vrm) return;
+  restBody(vrm, 1);
+  relaxFace(vrm, 1);
+  relaxHands(vrm, 1);
+  const em = vrm.expressionManager;
+  if (em) {
+    for (const key of EMOTIONS) {
+      emo[key] = 0;
+      emoTarget[key] = 0;
+      if (em.getExpression(key)) em.setValue(key, 0);
+    }
+    for (const key of ['aa', 'ih', 'ou', 'ee', 'oh', 'blink', 'blinkLeft', 'blinkRight', 'lookUp', 'lookDown', 'lookLeft', 'lookRight']) {
+      const name = key.startsWith('look') ? lookName(em, key) : key;
+      if (name && em.getExpression(name)) em.setValue(name, 0);
+    }
+  }
+  if (vrm.lookAt) { vrm.lookAt.yaw = 0; vrm.lookAt.pitch = 0; }
+  lastBlendAt = -1;
+}
+
+/** Put the humanoid into a neutral, level-armed T-pose and clear tracked expressions. */
+export function setTrackedTPose(vrm) {
+  if (!vrm) return;
+  resetTrackedPose(vrm);
+  // restBody deliberately rotates upper arms down (±1.2 rad). Identity normalized
+  // rotations restore the neutral horizontal arm line used by the VRM rest/T-pose.
+  for (const name of ['leftUpperArm', 'rightUpperArm', 'leftLowerArm', 'rightLowerArm', 'leftHand', 'rightHand']) {
+    const bone = vrm.humanoid?.getNormalizedBoneNode(name);
+    if (bone) bone.quaternion.identity();
+  }
+  vrm.scene?.updateMatrixWorld?.(true);
 }
 
 // ---------------------------------------------------------------------------

@@ -15,7 +15,7 @@ export function initExportPanel({ list, propsList, texCount, propCount, sizeSele
   };
   const placed = () => props.props.filter((p) => p.visible && p.opacity > 0);
   const keepOf = (g) => {
-    if (!keeps.has(g.key)) keeps.set(g.key, { replace: true, recolour: true, colorize: true, opacity: true, hidden: true, name: '', off: new Set() });
+    if (!keeps.has(g.key)) keeps.set(g.key, { replace: true, recolour: true, colorize: true, opacity: true, hidden: true, paint: true, name: '', off: new Set() });
     return keeps.get(g.key);
   };
 
@@ -29,6 +29,7 @@ export function initExportPanel({ list, propsList, texCount, propCount, sizeSele
     if (e.colorize) out.push({ label: 'Colorize', get: () => k.colorize, set: (v) => (k.colorize = v) });
     if (e.opacity) out.push({ label: 'Transparency', get: () => k.opacity, set: (v) => (k.opacity = v) });
     if (e.hidden) out.push({ label: 'Hidden', note: 'part is removed', get: () => k.hidden, set: (v) => (k.hidden = v) });
+    if (e.paint) out.push({ label: 'Vector / brush painting', note: 'flattened into the texture', get: () => k.paint, set: (v) => (k.paint = v) });
     for (const l of g.layers.filter((x) => x.on && x.layer)) {
       const n = g.layers.indexOf(l) + 1;
       const uv = l.mode === 'uv';
@@ -46,7 +47,7 @@ export function initExportPanel({ list, propsList, texCount, propCount, sizeSele
   function render() {
     const edited = textures.groups.filter(isEdited);
     list.replaceChildren();
-    if (!edited.length) list.append(h('p', { class: 'tx-empty' }, 'No textures have been edited yet. Replace, recolour, hide or add effect layers in the Textures panel and they will show up here.'));
+    if (!edited.length) list.append(h('p', { class: 'tx-empty' }, 'No textures have been edited yet. Replace, recolour, paint, hide or add effect layers in the Textures panel and they will show up here.'));
     for (const g of edited) {
       const rs = rows(g);
       const master = h('input', { type: 'checkbox', 'aria-label': `Keep every edit of ${g.label}` });
@@ -104,7 +105,7 @@ export function initExportPanel({ list, propsList, texCount, propCount, sizeSele
   function setAll(v) {
     for (const g of textures.groups.filter(isEdited)) {
       const k = keepOf(g);
-      Object.assign(k, { replace: v, recolour: v, colorize: v, opacity: v, hidden: v });
+      Object.assign(k, { replace: v, recolour: v, colorize: v, opacity: v, hidden: v, paint: v });
       k.off = v ? new Set() : new Set(g.layers.map((l) => l.id));
     }
     render();
@@ -120,7 +121,7 @@ export function initExportPanel({ list, propsList, texCount, propCount, sizeSele
       const e = editsOf(g);
       const k = o.textures[g.key];
       flat += k.layers.length;
-      other += (e.replace && k.replace) + (e.recolour && k.recolour) + (e.colorize && k.colorize) + (e.opacity && k.opacity) + (e.hidden && k.hidden);
+      other += (e.replace && k.replace) + (e.recolour && k.recolour) + (e.colorize && k.colorize) + (e.opacity && k.opacity) + (e.hidden && k.hidden) + (e.paint && k.paint);
     }
     const s = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
     summary.textContent = `${s(flat, 'layer')} flattened, ${s(other, 'other edit')}, ${s(o.propCount, 'prop')} exported.`;
@@ -131,11 +132,11 @@ export function initExportPanel({ list, propsList, texCount, propCount, sizeSele
     const textureOpts = {};
     for (const g of textures.groups) {
       if (!isEdited(g)) {
-        textureOpts[g.key] = { replace: false, recolour: false, colorize: false, opacity: false, hidden: false, layers: [] }; // untouched textures have nothing to bake
+        textureOpts[g.key] = { replace: false, recolour: false, colorize: false, opacity: false, hidden: false, paint: false, layers: [] }; // untouched textures have nothing to bake
         continue;
       }
       const k = keepOf(g);
-      textureOpts[g.key] = { name: k.name.trim(), replace: k.replace, recolour: k.recolour, colorize: k.colorize, opacity: k.opacity, hidden: k.hidden, layers: editsOf(g).layers.filter((l) => !k.off.has(l.id)).map((l) => l.id) };
+      textureOpts[g.key] = { name: k.name.trim(), replace: k.replace, recolour: k.recolour, colorize: k.colorize, opacity: k.opacity, hidden: k.hidden, paint: k.paint, layers: editsOf(g).layers.filter((l) => !k.off.has(l.id)).map((l) => l.id) };
     }
     const items = {};
     for (const p of placed()) items[p.id] = { include: propKeep(p).include, name: propKeep(p).name.trim() };

@@ -73,8 +73,7 @@
         <fieldset>
           <legend>Tracking</legend>
           <label class="chk"><input id="body" type="checkbox" /> Body (shoulders move the torso)</label>
-          <label class="chk"><input id="arms" type="checkbox" /> Arms (needs elbows in frame)</label>
-          <label class="chk"><input id="hands" type="checkbox" /> Fingers (heavier)</label>
+          <label class="chk" title="Tracks your arms and fingers. Needs your hands in frame; the arm reaches from the hand when the elbow is out of view."><input id="hands" type="checkbox" /> Hands (arms and fingers)</label>
           <label>Upper-body movement <input id="torsoGain" type="range" min="0" max="3" step="0.05" /></label>
           <label class="chk" title="Show the reminder about what a .vrm export contains"><input id="show-export-note" type="checkbox" /> Remind me what Export as .vrm includes</label>
           <label title="How far the eyes move for a given pupil movement. Raise it if the eyes barely move.">Eye movement <input id="eyeGain" type="range" min="0.5" max="4" step="0.1" /></label>
@@ -83,14 +82,15 @@
 
         <fieldset>
           <legend>Mouth limit</legend>
-          <p class="note">Lower these if the mouth shapes poke through the mesh. 100% is the full blendshape.</p>
+          <p class="note">Each bar sets the lowest and highest value of its mouth shape. Pull the right end in if a shape pokes through the mesh.</p>
           <label class="chk"><input id="mouthBlend" type="checkbox" /> Read the mouth from face blendshapes (more accurate)</label>
           <label>All vowels <input id="mouthMax" type="range" min="0" max="1" step="0.05" /></label>
-          <label>A <input id="limA" type="range" min="0" max="1" step="0.05" /></label>
-          <label>I <input id="limI" type="range" min="0" max="1" step="0.05" /></label>
-          <label>U <input id="limU" type="range" min="0" max="1" step="0.05" /></label>
-          <label>E <input id="limE" type="range" min="0" max="1" step="0.05" /></label>
-          <label>O <input id="limO" type="range" min="0" max="1" step="0.05" /></label>
+          <div class="dual" style="--c:#ef5350"><span class="dl">A</span><div class="dtrack"><div class="dfill"></div><input class="dual-in dual-lo" id="minA" type="range" min="0" max="1" step="0.01" aria-label="A lowest" /><input class="dual-in dual-hi" id="limA" type="range" min="0" max="1" step="0.01" aria-label="A highest" /></div></div>
+          <div class="dual" style="--c:#fdd835"><span class="dl">I</span><div class="dtrack"><div class="dfill"></div><input class="dual-in dual-lo" id="minI" type="range" min="0" max="1" step="0.01" aria-label="I lowest" /><input class="dual-in dual-hi" id="limI" type="range" min="0" max="1" step="0.01" aria-label="I highest" /></div></div>
+          <div class="dual" style="--c:#42a5f5"><span class="dl">U</span><div class="dtrack"><div class="dfill"></div><input class="dual-in dual-lo" id="minU" type="range" min="0" max="1" step="0.01" aria-label="U lowest" /><input class="dual-in dual-hi" id="limU" type="range" min="0" max="1" step="0.01" aria-label="U highest" /></div></div>
+          <div class="dual" style="--c:#66bb6a"><span class="dl">E</span><div class="dtrack"><div class="dfill"></div><input class="dual-in dual-lo" id="minE" type="range" min="0" max="1" step="0.01" aria-label="E lowest" /><input class="dual-in dual-hi" id="limE" type="range" min="0" max="1" step="0.01" aria-label="E highest" /></div></div>
+          <div class="dual" style="--c:#ab47bc"><span class="dl">O</span><div class="dtrack"><div class="dfill"></div><input class="dual-in dual-lo" id="minO" type="range" min="0" max="1" step="0.01" aria-label="O lowest" /><input class="dual-in dual-hi" id="limO" type="range" min="0" max="1" step="0.01" aria-label="O highest" /></div></div>
+          <label title="Mouth movement weaker than this counts as a still face, so the avatar's neutral mouth stays put.">Neutral hold <input id="mouthDead" type="range" min="0" max="0.5" step="0.01" /></label>
         </fieldset>
 
         <fieldset>
@@ -154,7 +154,6 @@
           <legend>If something moves backwards</legend>
           <label class="chk"><input id="mirror" type="checkbox" /> Mirror view (swap left/right)</label>
           <label class="chk"><input id="swapBlink" type="checkbox" /> Swap blink eyes</label>
-          <label class="chk"><input id="swapHands" type="checkbox" /> Swap hands</label>
           <label class="chk"><input id="flipEyeX" type="checkbox" /> Flip eyes left/right</label>
           <label class="chk"><input id="flipEyeY" type="checkbox" /> Flip eyes up/down</label>
         </fieldset>

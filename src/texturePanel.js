@@ -3,6 +3,10 @@ import { icon } from './icons.js';
 import { MAX_LAYERS } from './flatMaterial.js';
 import { wrapSlider } from './sliderNumber.js';
 import { exportTexturePng, exportUvPng } from './paintKit.js';
+import { openVectorEditor } from './vectorEditor.js';
+import { hasPaint } from './vectorPaint.js';
+
+const hasGroupPaint = (g) => hasPaint(g.paintData) || hasPaint(g.basePaintData) || hasPaint(g.replacePaintData);
 
 /** Tiny DOM helper: h('div', {class:'x', onclick}, child, child...) */
 function h(tag, props = {}, ...kids) {
@@ -21,7 +25,44 @@ function h(tag, props = {}, ...kids) {
  * The left-hand texture panel: one row per texture on the model, each with
  * Hide, Replace and Effect (spray / follow-UV layer + mask) controls.
  */
-export function initTexturePanel({ list, filter, count, showAllBtn, manager, toast, getBase = () => 'avatar' }) {
+export function initTexturePanel({ list, filter, count, showAllBtn, manager, toast, previewCanvas = null, resizePreview = () => {}, getBase = () => 'avatar', texturesPanel = document.querySelector('#panel-textures'), getCameraState = () => false, onToggleCamera = async () => {}, onResetPosition = () => {}, onTPose = () => {} }) {
+  let activeVectorEditor = null;
+  let vectorEditorSession = false;
+  let restoreTexturePanelHidden = true;
+  let swappingVectorEditor = false;
+
+  function launchVectorEditor(g, options = {}) {
+    if (!vectorEditorSession) {
+      restoreTexturePanelHidden = texturesPanel?.hidden ?? true;
+      vectorEditorSession = true;
+    }
+    if (activeVectorEditor) {
+      swappingVectorEditor = true;
+      activeVectorEditor.close({ keepTexturesPanel: true });
+      swappingVectorEditor = false;
+    }
+    const editor = openVectorEditor({
+      group: g, manager, toast, previewCanvas, resizePreview, texturesPanel,
+      getCameraState, onToggleCamera, onResetPosition, onTPose,
+      startInMaskMode: !!options.startInMaskMode,
+      maskTargetLayer: options.maskTargetLayer ?? null,
+      onSwitchTexture: (nextGroup, nextOptions) => launchVectorEditor(nextGroup, nextOptions),
+      onClose: ({ keepTexturesPanel = false } = {}) => {
+        if (activeVectorEditor === editor) activeVectorEditor = null;
+        if (!keepTexturesPanel && !swappingVectorEditor) {
+          vectorEditorSession = false;
+          if (texturesPanel) {
+            texturesPanel.classList.remove('ve-textures-popout');
+            texturesPanel.hidden = restoreTexturePanelHidden;
+            document.querySelector('#btn-textures')?.setAttribute('aria-pressed', String(!restoreTexturePanelHidden));
+          }
+        }
+      },
+    });
+    activeVectorEditor = editor;
+    return editor;
+  }
+
   const empty = h('p', { class: 'tx-empty' }, 'Load a model to see its textures.');
 
   function pick(g, slot, layer) {
@@ -156,6 +197,7 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
       opacityRow(g, 'effect', !l.layer, l),
       speedRow(g, 'layer', l.layer, l),
       fileRow(g, 'Mask', l.mask, 'mask', l),
+      h('button', { type: 'button', class: 'draw-mask-btn', disabled: !l.layer, title: l.layer ? `Paint an editable UV mask for Follow UV layer ${i + 1}` : 'Add an effect texture before drawing its mask', onclick: () => launchVectorEditor(g, { startInMaskMode: true, maskTargetLayer: l }) }, 'Draw Mask'),
       h(
         'label',
         { class: 'sw' },
@@ -173,6 +215,11 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
       h('div', { class: 'grp' }, h('h4', {}, 'Whole texture transparency'), opacityRow(g)),
       hslGroup(g),
       tintGroup(g),
+      h('div', { class: 'grp tx-paint-group' }, h('h4', {}, 'Texture paint'),
+        h('p', { class: 'tx-empty' }, 'Draw editable vector paths, images, and brush strokes directly on this UV texture.'),
+        h('button', { type: 'button', class: 'add-layer', onclick: () => launchVectorEditor(g) }, 'Open Texture Paint'),
+        h('button', { type: 'button', class: 'tx-paint-visibility', disabled: !hasGroupPaint(g), title: hasGroupPaint(g) ? 'Hide or show Texture Paint for this texture only' : 'Paint something first to enable visibility', 'aria-pressed': String(g.paintVisible !== false), onclick: () => manager.setPaintVisible(g, g.paintVisible === false) },
+          icon(g.paintVisible === false ? 'eyeOff' : 'eye'), g.paintVisible === false ? ' Show paint on this texture' : ' Hide paint on this texture')),
       h('div', { class: 'grp' }, h('h4', {}, 'Replace texture'), fileRow(g, 'Image / animation', g.replace, 'replace'), opacityRow(g, 'replace', !g.replace), speedRow(g, 'replace', g.replace)),
       h(
         'div',
@@ -196,7 +243,7 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
   }
 
   function row(g) {
-    const tags = [g.hidden && 'hidden', g.opacity < 1 && `${Math.round(g.opacity * 100)}% opaque`, g.replace && 'replaced', (g.hsl.h !== 0 || g.hsl.s !== 1 || g.hsl.l !== 0) && 'recoloured', ...g.layers.filter((l) => l.on && l.layer).map((l, i, all) => (all.length > 1 ? `layer ${g.layers.indexOf(l) + 1}: ` : '') + (l.mode === 'uv' ? 'UV effect' : 'spray'))].filter(Boolean);
+    const tags = [hasGroupPaint(g) && 'painted', g.hidden && 'hidden', g.opacity < 1 && `${Math.round(g.opacity * 100)}% opaque`, g.replace && 'replaced', (g.hsl.h !== 0 || g.hsl.s !== 1 || g.hsl.l !== 0) && 'recoloured', ...g.layers.filter((l) => l.on && l.layer).map((l, i, all) => (all.length > 1 ? `layer ${g.layers.indexOf(l) + 1}: ` : '') + (l.mode === 'uv' ? 'UV effect' : 'spray'))].filter(Boolean);
     const sub = `${g.matNames.join(', ') || 'no material name'} · ${g.meshes.length} mesh${g.meshes.length === 1 ? '' : 'es'}`;
     return h(
       'div',

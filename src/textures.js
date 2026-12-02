@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { loadMedia } from './media.js';
 import { loadFile, saveFile, removeFile } from './storage.js';
 import { whiteTexture, MAX_LAYERS } from './flatMaterial.js';
+import { copyPaintData, emptyPaintData, hasPaint, imageSize, renderArtwork } from './vectorPaint.js';
 
 /**
  * Everything the texture panel can do to a model.
@@ -53,13 +54,58 @@ export function colorizeColor(c, t) {
   c.lerpColors(src, c, t.amount);
 }
 
-export const newLayer = (id) => ({ id, on: false, mode: 'screen', opacity: 1, speed: 1, layer: null, mask: null });
+export const newLayer = (id) => ({ id, on: false, mode: 'screen', opacity: 1, speed: 1, layer: null, mask: null, maskBase: null, maskPaintData: null });
 /** Storage name of a file slot. Layer 0 keeps the original names ('layer', 'mask') so older saves still load. */
 const slotName = (layer, kind) => (kind === 'replace' ? 'replace' : layer.id === 0 ? kind : `${kind}${layer.id}`);
 const disposeLayer = (l) => {
   l.layer?.dispose();
   l.mask?.dispose();
+  l.maskBase?.dispose();
 };
+
+function resizePaintDocument(input, width, height) {
+  const data = copyPaintData(input);
+  const oldW = Number(data.canvasWidth) || width;
+  const oldH = Number(data.canvasHeight) || height;
+  if (oldW !== width || oldH !== height) {
+    const sx = width / oldW, sy = height / oldH, sw = Math.sqrt(sx * sy);
+    for (const layer of data.layers) {
+      for (const obj of layer.objects ?? []) {
+        if (obj.type === 'path') {
+          for (const point of obj.points ?? []) {
+            point.x *= sx; point.y *= sy;
+            for (const key of ['in', 'out']) if (point[key]) { point[key].x *= sx; point[key].y *= sy; }
+          }
+        } else {
+          obj.x *= sx; obj.y *= sy;
+          if (Number.isFinite(obj.w)) obj.w *= sx;
+          if (Number.isFinite(obj.h)) obj.h *= sy;
+          if (obj.fontSize) obj.fontSize *= sw;
+        }
+      }
+      for (const stroke of layer.strokes ?? []) {
+        for (const point of stroke.points ?? []) { point.x *= sx; point.y *= sy; }
+        stroke.width *= sw;
+      }
+    }
+  }
+  data.canvasWidth = width; data.canvasHeight = height;
+  return data;
+}
+
+function copyTextureSettings(target, source) {
+  if (!source) return;
+  target.colorSpace = source.colorSpace || THREE.SRGBColorSpace;
+  target.flipY = source.flipY;
+  target.wrapS = source.wrapS; target.wrapT = source.wrapT;
+  target.magFilter = source.magFilter; target.minFilter = source.minFilter;
+  target.anisotropy = source.anisotropy;
+  target.mapping = source.mapping;
+  target.offset.copy(source.offset); target.repeat.copy(source.repeat);
+  target.center.copy(source.center); target.rotation = source.rotation;
+  target.matrixAutoUpdate = source.matrixAutoUpdate;
+  if (!source.matrixAutoUpdate) target.matrix.copy(source.matrix);
+}
 
 export class TextureManager {
   constructor() {
@@ -68,6 +114,36 @@ export class TextureManager {
     this.vrm = null;
     this.listeners = new Set();
     this.token = 0; // guards async restores against a newer model
+    // Embedded image layers may finish decoding after the first canvas bake (for example
+    // after reopening a saved avatar). Re-bake once the image is ready so they reach the
+    // live material and any subsequent VRM export.
+    if (typeof window !== 'undefined') window.addEventListener('vector-paint-image-ready', () => {
+      for (const group of this.groups) {
+        if (group.paintData?.layers?.some((layer) => layer.objects?.some((object) => object.type === 'image'))) {
+          this.updatePaintTexture(group);
+          this.apply(group);
+        }
+        for (const target of ['base', 'replace']) {
+          const doc = target === 'base' ? group.basePaintData : group.replacePaintData;
+          if (doc?.layers?.some((layer) => layer.objects?.some((object) => object.type === 'image'))) this.updateSourcePaintTexture(group, target);
+        }
+        for (const layer of group.layers ?? []) {
+          if (!layer.maskPaintData?.layers?.some((paintLayer) => paintLayer.objects?.some((object) => object.type === 'image'))) continue;
+          const rebuild = async () => {
+            try { await layer._maskBasePersistPromise; } catch { /* use the best available base */ }
+            const base = layer.maskBase?.texture?.image ?? layer.mask?.texture?.image ?? null;
+            const [w, h] = imageSize(base, 2048);
+            const canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h;
+            const ctx = canvas.getContext('2d');
+            if (base) { try { ctx.drawImage(base, 0, 0, w, h); } catch { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, w, h); } }
+            else { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, w, h); }
+            ctx.drawImage(renderArtwork(layer.maskPaintData, w, h, { mask: true }), 0, 0);
+            this.setPaintMaskCanvas(group, layer, canvas, true);
+          };
+          rebuild().catch((err) => console.warn('[textures] mask image layer preview update failed:', err));
+        }
+      }
+    });
   }
 
   onChange(fn) {
@@ -100,6 +176,7 @@ export class TextureManager {
             meshes: new Set(),
             map: mat.map ?? null,
             hidden: false,
+            paintVisible: true,
             opacity: 1,
             replaceOpacity: 1,
             hsl: newHsl(),
@@ -108,6 +185,19 @@ export class TextureManager {
             replace: null,
             layers: [newLayer(0)],
             nextId: 1,
+            paintData: emptyPaintData(),
+            paintCanvas: null,
+            paintTexture: null,
+            basePaintData: emptyPaintData(),
+            replacePaintData: emptyPaintData(),
+            basePaintCanvas: null,
+            replacePaintCanvas: null,
+            basePaintTexture: null,
+            replacePaintTexture: null,
+            replacePaintBaseMedia: null,
+            basePaintLocked: true,
+            replacePaintLocked: true,
+            paintPreviewTarget: 'auto',
             open: false,
           };
           Object.defineProperty(g, 'effect', { get: () => g.layers[0] });
@@ -143,6 +233,10 @@ export class TextureManager {
     for (const g of this.groups) {
       g.replace?.dispose();
       g.layers.forEach(disposeLayer);
+      g.paintTexture?.dispose();
+      g.basePaintTexture?.dispose();
+      g.replacePaintTexture?.dispose();
+      g.replacePaintBaseMedia?.dispose?.();
     }
     this.groups = [];
     this.vrm = null;
@@ -159,10 +253,13 @@ export class TextureManager {
     try {
       const state = {};
       for (const g of this.groups) {
-        const custom = g.layers.length > 1 || g.layers[0].id !== 0 || g.layers.some((l) => l.on || l.mode !== 'screen' || l.opacity !== 1 || l.speed !== 1);
-        if (g.hidden || g.opacity !== 1 || g.replaceOpacity !== 1 || g.replaceSpeed !== 1 || hslActive(g.hsl) || tintActive(g.tint) || custom) {
+        const custom = g.layers.length > 1 || g.layers[0].id !== 0 || g.layers.some((l) => l.on || l.mode !== 'screen' || l.opacity !== 1 || l.speed !== 1 || hasPaint(l.maskPaintData) || !!l.maskBase?.file);
+        if (g.hidden || g.paintVisible === false || g.basePaintLocked === false || g.replacePaintLocked === false || g.opacity !== 1 || g.replaceOpacity !== 1 || g.replaceSpeed !== 1 || hslActive(g.hsl) || tintActive(g.tint) || custom) {
           state[g.key] = {
             hidden: g.hidden,
+            paintVisible: g.paintVisible !== false,
+            basePaintLocked: g.basePaintLocked !== false,
+            replacePaintLocked: g.replacePaintLocked !== false,
             opacity: g.opacity,
             replaceOpacity: g.replaceOpacity,
             hsl: { ...g.hsl },
@@ -186,14 +283,21 @@ export class TextureManager {
     return this.groups.map((g) => ({
       key: g.key,
       hidden: g.hidden,
+      paintVisible: g.paintVisible !== false,
       opacity: g.opacity,
       replaceOpacity: g.replaceOpacity,
       hsl: { ...g.hsl },
       tint: { ...g.tint },
+      paintData: copyPaintData(g.paintData),
+      basePaintData: copyPaintData(g.basePaintData),
+      replacePaintData: copyPaintData(g.replacePaintData),
+      replacePaintBase: g.replacePaintBaseMedia?.file ?? null,
+      basePaintLocked: g.basePaintLocked !== false,
+      replacePaintLocked: g.replacePaintLocked !== false,
       replaceSpeed: g.replaceSpeed,
       nextId: g.nextId,
       replace: g.replace?.file ?? null,
-      layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, opacity: l.opacity, speed: l.speed, layer: l.layer?.file ?? null, mask: l.mask?.file ?? null })),
+      layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, opacity: l.opacity, speed: l.speed, layer: l.layer?.file ?? null, mask: l.mask?.file ?? null, maskBase: l.maskBase?.file ?? null, maskPaintData: l.maskPaintData ? copyPaintData(l.maskPaintData) : null })),
     }));
   }
 
@@ -213,38 +317,69 @@ export class TextureManager {
     }
   }
 
+  /** Persist and restore the captured still frame used when painting an animated replacement. */
+  async syncFrozenReplacementBase(g, file) {
+    if ((g.replacePaintBaseMedia?.file ?? null) === file) return;
+    g.replacePaintBaseMedia?.dispose?.();
+    g.replacePaintBaseMedia = null;
+    if (file) {
+      const media = await loadMedia(file);
+      media.file = file;
+      g.replacePaintBaseMedia = media;
+      await saveFile(this.fileKey(g, 'paintReplaceBase'), file);
+    } else {
+      await removeFile(this.fileKey(g, 'paintReplaceBase'));
+    }
+  }
+
   async restoreSnapshot(snap) {
     const token = this.token;
     for (const s of snap) {
       const g = this.groups.find((x) => x.key === s.key);
       if (!g) continue;
       g.hidden = s.hidden;
+      g.paintVisible = s.paintVisible !== false;
       g.opacity = s.opacity;
       g.replaceOpacity = s.replaceOpacity;
       g.hsl = { ...s.hsl };
       g.tint = { ...s.tint };
+      g.paintData = copyPaintData(s.paintData ?? g.paintData);
+      g.basePaintData = copyPaintData(s.basePaintData ?? g.basePaintData ?? emptyPaintData());
+      g.replacePaintData = copyPaintData(s.replacePaintData ?? g.replacePaintData ?? emptyPaintData());
+      g.basePaintLocked = s.basePaintLocked !== false;
+      g.replacePaintLocked = s.replacePaintLocked !== false;
+      saveFile(this.paintKey(g), copyPaintData(g.paintData)).catch(() => {});
+      saveFile(this.texturePaintKey(g, 'base'), copyPaintData(g.basePaintData)).catch(() => {});
+      saveFile(this.texturePaintKey(g, 'replace'), copyPaintData(g.replacePaintData)).catch(() => {});
       g.replaceSpeed = s.replaceSpeed;
       g.nextId = s.nextId;
       const old = g.layers;
       const next = s.layers.map((ls) => {
         const l = old.find((x) => x.id === ls.id) ?? newLayer(ls.id);
-        Object.assign(l, { on: ls.on, mode: ls.mode, opacity: ls.opacity, speed: ls.speed });
+        Object.assign(l, { on: ls.on, mode: ls.mode, opacity: ls.opacity, speed: ls.speed, maskPaintData: ls.maskPaintData ? copyPaintData(ls.maskPaintData) : null });
         return l;
       });
       for (const l of old) {
         if (next.includes(l)) continue;
         disposeLayer(l);
-        for (const kind of ['layer', 'mask']) removeFile(this.fileKey(g, slotName(l, kind))).catch(() => {});
+        for (const kind of ['layer', 'mask', 'maskBase', 'maskPaint']) removeFile(this.fileKey(g, slotName(l, kind))).catch(() => {});
       }
       g.layers = next;
       await this.syncSlot(g, 'replace', g.layers[0], s.replace);
+      await this.syncFrozenReplacementBase(g, s.replacePaintBase ?? null);
       for (let i = 0; i < next.length; i++) {
         await this.syncSlot(g, 'layer', next[i], s.layers[i].layer);
         await this.syncSlot(g, 'mask', next[i], s.layers[i].mask);
+        await this.syncSlot(g, 'maskBase', next[i], s.layers[i].maskBase ?? null);
+        if (next[i].maskPaintData) saveFile(this.fileKey(g, slotName(next[i], 'maskPaint')), copyPaintData(next[i].maskPaintData)).catch(() => {});
+        else removeFile(this.fileKey(g, slotName(next[i], 'maskPaint'))).catch(() => {});
         next[i].layer?.setSpeed?.(next[i].speed);
         next[i].mask?.setSpeed?.(next[i].speed);
       }
       g.replace?.setSpeed?.(g.replaceSpeed);
+      this.updatePaintTexture(g);
+      this.updateSourcePaintTexture(g, 'base');
+      this.updateSourcePaintTexture(g, 'replace');
       if (token !== this.token) return;
       this.apply(g);
     }
@@ -271,6 +406,9 @@ export class TextureManager {
       const s = state[g.key];
       if (s) {
         g.hidden = !!s.hidden;
+        g.paintVisible = s.paintVisible !== false;
+        g.basePaintLocked = s.basePaintLocked !== false;
+        g.replacePaintLocked = s.replacePaintLocked !== false;
         g.opacity = unit(s.opacity);
         g.replaceOpacity = unit(s.replaceOpacity);
         g.hsl = cleanHsl(s.hsl);
@@ -287,7 +425,21 @@ export class TextureManager {
         }));
         g.nextId = Math.max(Number.isInteger(s.nextId) ? s.nextId : 0, ...g.layers.map((l) => l.id + 1));
       }
-      const jobs = [['replace', null, 'replace'], ...g.layers.flatMap((l) => [[slotName(l, 'layer'), l, 'layer'], [slotName(l, 'mask'), l, 'mask']])];
+      try {
+        const savedPaint = await loadFile(this.fileKey(g, 'paint'));
+        if (savedPaint) g.paintData = copyPaintData(savedPaint);
+        const savedBasePaint = await loadFile(this.fileKey(g, 'paintBase'));
+        if (savedBasePaint) g.basePaintData = copyPaintData(savedBasePaint);
+        const savedReplacePaint = await loadFile(this.fileKey(g, 'paintReplace'));
+        if (savedReplacePaint) g.replacePaintData = copyPaintData(savedReplacePaint);
+      } catch (err) { console.warn(`[textures] couldn't restore painting for ${g.label}:`, err); }
+      for (const layer of g.layers) {
+        try {
+          const savedMaskPaint = await loadFile(this.fileKey(g, slotName(layer, 'maskPaint')));
+          layer.maskPaintData = savedMaskPaint ? copyPaintData(savedMaskPaint) : null;
+        } catch (err) { console.warn(`[textures] couldn't restore editable mask artwork for ${g.label}:`, err); }
+      }
+      const jobs = [['replace', null, 'replace'], ...g.layers.flatMap((l) => [[slotName(l, 'layer'), l, 'layer'], [slotName(l, 'mask'), l, 'mask'], [slotName(l, 'maskBase'), l, 'maskBase']])];
       for (const [name, layer, kind] of jobs) {
         const file = await read(name);
         if (token !== this.token) return; // a newer model took over
@@ -300,6 +452,14 @@ export class TextureManager {
           console.warn(`[textures] couldn't restore ${name} for ${g.label}:`, err);
         }
       }
+      const savedFrozenReplacementBase = await loadFile(this.fileKey(g, 'paintReplaceBase')).catch(() => null);
+      if (savedFrozenReplacementBase) {
+        try { await this.syncFrozenReplacementBase(g, savedFrozenReplacementBase); }
+        catch (err) { console.warn(`[textures] couldn't restore frozen replacement frame for ${g.label}:`, err); }
+      }
+      this.updatePaintTexture(g);
+      this.updateSourcePaintTexture(g, 'base');
+      this.updateSourcePaintTexture(g, 'replace');
       this.apply(g);
     }
     if (token === this.token) this.emit();
@@ -312,7 +472,13 @@ export class TextureManager {
     const on = g.layers.filter((l) => l.on && l.layer).slice(0, MAX_LAYERS);
     // Colour-only materials have no texture to recolour, so their colour itself is shifted instead.
     const viaColor = !g.map && !g.replace;
-    const wantMap = g.replace?.texture ?? g.map ?? (on.length ? whiteTexture() : null);
+    const paintVisible = g.paintVisible !== false;
+    const effectiveBaseMap = paintVisible && g.basePaintTexture ? g.basePaintTexture : g.map;
+    const effectiveReplaceMap = paintVisible && g.replacePaintTexture ? g.replacePaintTexture : g.replace?.texture;
+    const previewTarget = g.paintPreviewTarget ?? 'auto';
+    const showReplacement = !!g.replace && previewTarget !== 'base';
+    const activeMap = previewTarget === 'base' ? effectiveBaseMap : showReplacement ? effectiveReplaceMap : effectiveBaseMap;
+    const wantMap = activeMap ?? (on.length || g.paintTexture ? whiteTexture() : null);
 
     for (const m of g.materials) {
       if (m.map !== wantMap) {
@@ -322,10 +488,10 @@ export class TextureManager {
       // A replacement image/animation with transparent pixels should cut through the model
       // (like a cutout) instead of drawing them black. Materials already blending keep doing so.
       const o = g.original.get(m);
-      const cut = g.replace && !o.transparent ? Math.max(o.alphaTest, 0.5) : o.alphaTest;
+      const cut = showReplacement && !o.transparent ? Math.max(o.alphaTest, 0.5) : o.alphaTest;
       // The cutout test runs on alpha *after* opacity is applied, so below the cutoff everything would
       // vanish. Scale the cutoff by the same opacity so it keeps testing the texture's own alpha.
-      const fade = o.opacity * g.opacity * (g.replace ? g.replaceOpacity : 1);
+      const fade = o.opacity * g.opacity * (showReplacement ? g.replaceOpacity : 1);
       const testAt = cut * fade;
       if (m.alphaTest !== testAt) {
         if (m.alphaTest > 0 !== testAt > 0) m.needsUpdate = true; // the shader only changes when the test turns on/off
@@ -334,7 +500,7 @@ export class TextureManager {
 
       // Transparency slider: blend the material over whatever is behind it.
       const wantOpacity = o.opacity * g.opacity;
-      const wantBlend = o.transparent || g.opacity < 1 || (!!g.replace && g.replaceOpacity < 1);
+      const wantBlend = o.transparent || g.opacity < 1 || (showReplacement && g.replaceOpacity < 1);
       if (m.opacity !== wantOpacity) m.opacity = wantOpacity;
       if (m.transparent !== wantBlend) {
         m.transparent = wantBlend;
@@ -348,11 +514,13 @@ export class TextureManager {
       }
 
       const fx = m.userData.fx;
+      fx.uPaint.value = g.paintTexture ?? whiteTexture();
+      fx.uPaintOn.value = paintVisible && g.paintTexture && hasPaint(g.paintData) ? 1 : 0;
       if (!viaColor && tintActive(g.tint)) fx.uTint.value.set(...tintHs(g.tint), g.tint.amount);
       else fx.uTint.value.set(0, 0, 0);
       if (viaColor) fx.uHsl.value.set(0, 1, 0);
       else fx.uHsl.value.set((g.hsl.h * Math.PI) / 180, g.hsl.s, g.hsl.l);
-      fx.uBaseAlpha.value = g.replace ? g.replaceOpacity : 1;
+      fx.uBaseAlpha.value = showReplacement ? g.replaceOpacity : 1;
       for (let i = 0; i < MAX_LAYERS; i++) {
         const l = on[i];
         fx[`uOn${i}`].value = l ? 1 : 0;
@@ -375,14 +543,256 @@ export class TextureManager {
   /** kind: 'replace' | 'layer' | 'mask' (the last two belong to `layer`, default the first one). */
   assign(g, kind, media, persistChoice = true, layer = g.layers[0]) {
     if (kind === 'replace') {
+      const previousFile = g.replace?.file ?? null;
+      if (persistChoice && previousFile !== (media?.file ?? null)) {
+        g.replacePaintBaseMedia?.dispose?.();
+        g.replacePaintBaseMedia = null;
+        removeFile(this.fileKey(g, 'paintReplaceBase')).catch(() => {});
+        g.replacePaintData = emptyPaintData();
+        g.replacePaintLocked = true;
+        removeFile(this.texturePaintKey(g, 'replace')).catch(() => {});
+      }
       g.replace?.dispose();
       g.replace = media;
       media?.setSpeed?.(g.replaceSpeed);
+      this.updateSourcePaintTexture(g, 'replace');
+      this.updatePaintTexture(g);
     } else {
       layer[kind]?.dispose();
       layer[kind] = media;
       media?.setSpeed?.(layer.speed); // a layer's mask follows the layer's speed
       if (kind === 'layer' && media && persistChoice) layer.on = true;
+      // Choosing/replacing a source mask starts a fresh editable mask document.
+      // Restores pass persistChoice=false and retain their saved base/document.
+      if (kind === 'mask' && persistChoice) {
+        layer.maskBase?.dispose?.();
+        layer.maskBase = null;
+        layer.maskPaintData = null;
+        removeFile(this.fileKey(g, slotName(layer, 'maskBase'))).catch(() => {});
+        removeFile(this.fileKey(g, slotName(layer, 'maskPaint'))).catch(() => {});
+      }
+    }
+  }
+
+  // -------------------------------------------------------------- texture paint ----
+  paintKey(g) { return this.fileKey(g, 'paint'); }
+  texturePaintKey(g, target) { return this.fileKey(g, target === 'base' ? 'paintBase' : 'paintReplace'); }
+
+  /** Composite one editable vector document over the selected underlying image without mutating that source. */
+  updateSourcePaintTexture(g, target) {
+    const isBase = target === 'base';
+    const dataKey = isBase ? 'basePaintData' : 'replacePaintData';
+    const canvasKey = isBase ? 'basePaintCanvas' : 'replacePaintCanvas';
+    const textureKey = isBase ? 'basePaintTexture' : 'replacePaintTexture';
+    const sourceTexture = isBase ? g.map : g.replace?.texture;
+    // If an animated replacement was unlocked, paint over the persisted still
+    // frame captured at that moment instead of the media canvas as it advances.
+    const sourceImage = isBase ? (sourceTexture?.image ?? null)
+      : (g.replacePaintBaseMedia?.texture?.image ?? sourceTexture?.image ?? null);
+    const hasFrozenReplacement = !isBase && !!g.replacePaintBaseMedia;
+    const doc = g[dataKey] ?? emptyPaintData();
+    if (!sourceImage || (!hasPaint(doc) && !hasFrozenReplacement)) {
+      g[textureKey]?.dispose?.();
+      g[textureKey] = null;
+      g[canvasKey] = null;
+      return;
+    }
+    const [width, height] = imageSize(sourceImage, 4096);
+    const sizedDoc = resizePaintDocument(doc, width, height);
+    g[dataKey] = sizedDoc;
+    const canvas = document.createElement('canvas');
+    canvas.width = width; canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    try {
+      ctx.drawImage(sourceImage, 0, 0, width, height);
+      if (hasPaint(sizedDoc)) ctx.drawImage(renderArtwork(sizedDoc, width, height), 0, 0);
+    } catch (err) {
+      console.warn(`[textures] couldn't composite ${target} texture paint for ${g.label}:`, err);
+      return;
+    }
+    let texture = g[textureKey];
+    if (!texture) texture = g[textureKey] = new THREE.CanvasTexture(canvas);
+    else texture.image = canvas;
+    copyTextureSettings(texture, sourceTexture);
+    texture.needsUpdate = true;
+    g[canvasKey] = canvas;
+  }
+
+  setTexturePaintData(g, target, data, commit = true) {
+    if (!g || !['base', 'replace'].includes(target)) return;
+    const dataKey = target === 'base' ? 'basePaintData' : 'replacePaintData';
+    g[dataKey] = copyPaintData(data);
+    this.updateSourcePaintTexture(g, target);
+    saveFile(this.texturePaintKey(g, target), copyPaintData(g[dataKey])).catch((err) => console.warn(`[textures] ${target} texture paint save failed:`, err));
+    this.apply(g);
+    if (commit) this.save();
+    this.emit();
+  }
+
+  persistTexturePaintDocument(g, target, data) {
+    if (!g || !['base', 'replace'].includes(target) || !data) return;
+    const dataKey = target === 'base' ? 'basePaintData' : 'replacePaintData';
+    g[dataKey] = copyPaintData(data);
+    saveFile(this.texturePaintKey(g, target), copyPaintData(g[dataKey])).catch((err) => console.warn(`[textures] ${target} texture paint document save failed:`, err));
+    this.save();
+  }
+
+  setPaintPreviewTarget(g, target = 'auto') {
+    if (!g) return;
+    g.paintPreviewTarget = ['base', 'replace'].includes(target) ? target : 'auto';
+    this.apply(g);
+  }
+
+  async setSourcePaintLocked(g, target, locked) {
+    if (!g || !['base', 'replace'].includes(target)) return;
+    // Unlocking an animated replacement explicitly captures and persists one
+    // frame. The subsequent paint result is static; UV effect layers remain animated.
+    if (!locked && target === 'replace' && g.replace?.animated && !g.replacePaintBaseMedia) {
+      const sourceImage = g.replace.texture?.image;
+      if (!sourceImage) throw new Error('The animated replacement has no current frame to capture.');
+      const [width, height] = imageSize(sourceImage, 4096);
+      const canvas = document.createElement('canvas');
+      canvas.width = width; canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      try { ctx.drawImage(sourceImage, 0, 0, width, height); }
+      catch { throw new Error('Could not capture this animated texture. Use a UV Effect layer to preserve its animation.'); }
+      const blob = await new Promise((resolve, reject) => canvas.toBlob((value) => value ? resolve(value) : reject(new Error('Could not save the captured animation frame.')), 'image/png'));
+      const file = new File([blob], `frozen-replacement-${g.label.replace(/[^\w.-]+/g, '_')}.png`, { type: 'image/png' });
+      const frozen = await loadMedia(file);
+      frozen.file = file;
+      g.replacePaintBaseMedia = frozen;
+      await saveFile(this.fileKey(g, 'paintReplaceBase'), file);
+      this.updateSourcePaintTexture(g, 'replace');
+      this.apply(g);
+    }
+    g[target === 'base' ? 'basePaintLocked' : 'replacePaintLocked'] = !!locked;
+    this.save();
+    this.emit();
+  }
+
+  /** Rebuild the transparent UV artwork texture. The original/replacement image remains the material base. */
+  updatePaintTexture(g) {
+    if (!hasPaint(g.paintData)) {
+      g.paintTexture?.dispose();
+      g.paintTexture = null;
+      g.paintCanvas = null;
+      return;
+    }
+    const image = g.replace?.texture?.image ?? g.map?.image;
+    const [w, h] = imageSize(image, 2048);
+    const data = g.paintData ?? emptyPaintData();
+    const oldW = Number(data.canvasWidth) || w, oldH = Number(data.canvasHeight) || h;
+    if (hasPaint(data) && (oldW !== w || oldH !== h)) {
+      const sx = w / oldW, sy = h / oldH, sw = Math.sqrt(sx * sy);
+      for (const layer of data.layers) {
+        for (const obj of layer.objects) {
+          if (obj.type === 'path') for (const point of obj.points ?? []) {
+            point.x *= sx; point.y *= sy;
+            for (const key of ['in', 'out']) if (point[key]) { point[key].x *= sx; point[key].y *= sy; }
+          } else { obj.x *= sx; obj.y *= sy; if (Number.isFinite(obj.w)) obj.w *= sx; if (Number.isFinite(obj.h)) obj.h *= sy; if (obj.fontSize) obj.fontSize *= sw; }
+        }
+        for (const stroke of layer.strokes) { for (const point of stroke.points ?? []) { point.x *= sx; point.y *= sy; } stroke.width *= sw; }
+      }
+    }
+    data.canvasWidth = w; data.canvasHeight = h;
+    g.paintData = data;
+    g.paintCanvas = renderArtwork(data, w, h);
+    if (!g.paintTexture) {
+      g.paintTexture = new THREE.CanvasTexture(g.paintCanvas);
+      g.paintTexture.colorSpace = THREE.SRGBColorSpace;
+      // GLTF UVs use the image's top-left origin; keep editor and exported PNG coordinates aligned.
+      g.paintTexture.flipY = false;
+    } else {
+      g.paintTexture.image = g.paintCanvas;
+    }
+    g.paintTexture.needsUpdate = true;
+  }
+
+  /** Replace an artwork document atomically (one global undo step), persist it per model, and refresh the avatar. */
+  setPaintData(g, data, commit = true) {
+    g.paintData = copyPaintData(data);
+    this.updatePaintTexture(g);
+    this.apply(g);
+    saveFile(this.paintKey(g), copyPaintData(g.paintData)).catch((err) => console.warn('[textures] painting save failed:', err));
+    if (commit) this.save();
+    this.emit();
+  }
+
+  /** Persist the editable vector document without re-rendering it to a texture.
+   *  The runtime CanvasTexture is only a non-destructive material preview; the
+   *  source of truth remains the structured SVG-like document in paintData.
+   */
+  persistPaintDocument(g, data) {
+    if (!g) return;
+    g.paintData = copyPaintData(data);
+    saveFile(this.paintKey(g), copyPaintData(g.paintData)).catch((err) => console.warn('[textures] vector document save failed:', err));
+    this.save();
+  }
+
+  /** Persist the editable mask document separately from the generated grayscale preview PNG. */
+  persistPaintMaskDocument(g, layer, data) {
+    if (!g || !layer || !data) return;
+    layer.maskPaintData = copyPaintData(data);
+    saveFile(this.fileKey(g, slotName(layer, 'maskPaint')), copyPaintData(layer.maskPaintData))
+      .catch((err) => console.warn('[textures] editable mask document save failed:', err));
+    this.save();
+  }
+
+  /** Keep the original/imported mask separate so reopening the editor never uses its own flattened preview as the base. */
+  async persistPaintMaskBase(g, layer, canvas) {
+    if (!g || !layer || !canvas || layer.maskBase?.file) return Promise.resolve();
+    if (layer._maskBasePersistPromise) return layer._maskBasePersistPromise;
+    layer._maskBasePersistPromise = (async () => {
+      const blob = await new Promise((resolve, reject) => canvas.toBlob((value) => value ? resolve(value) : reject(new Error('Could not save the original mask base.')), 'image/png'));
+      const file = new File([blob], `mask-base-${layer.id}.png`, { type: 'image/png' });
+      const media = await loadMedia(file);
+      media.file = file;
+      layer.maskBase?.dispose?.();
+      layer.maskBase = media;
+      await saveFile(this.fileKey(g, slotName(layer, 'maskBase')), file);
+      this.save();
+    })().catch((err) => {
+      console.warn('[textures] original mask base save failed:', err);
+      throw err;
+    }).finally(() => { layer._maskBasePersistPromise = null; });
+    return layer._maskBasePersistPromise;
+  }
+
+  /** Apply a hand-painted grayscale mask to one existing texture-effect layer. White reveals the effect; black hides it. */
+  async setPaintMaskCanvas(g, layer, canvas, commit = false) {
+    if (!layer || !canvas) return;
+    if (!layer.mask?._vectorCanvas) {
+      layer.mask?.dispose?.();
+      const texture = new THREE.CanvasTexture(canvas);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      texture.flipY = false;
+      texture.needsUpdate = true;
+      layer.mask = {
+        texture,
+        kind: 'image',
+        animated: false,
+        _vectorCanvas: true,
+        update() {},
+        dispose() { texture.dispose(); },
+      };
+    } else {
+      layer.mask.texture.image = canvas;
+      layer.mask.texture.needsUpdate = true;
+    }
+    this.apply(g);
+    this.emit();
+    if (commit) {
+      // Don't persist a flattened mask preview until the unmodified source mask is safely stored.
+      try { await layer._maskBasePersistPromise; } catch { /* keep the editable document even if its optional base PNG fails */ }
+      const maskKey = this.fileKey(g, slotName(layer, 'mask'));
+      const modelSig = this.sig;
+      canvas.toBlob((blob) => {
+        if (!blob) return;
+        const file = new File([blob], `painted-mask-${layer.id}.png`, { type: 'image/png' });
+        layer.mask.file = file;
+        saveFile(maskKey, file).catch((err) => console.warn('[textures] mask save failed:', err));
+        if (this.sig === modelSig && this.groups.includes(g)) this.save();
+      }, 'image/png');
     }
   }
 
@@ -393,6 +803,16 @@ export class TextureManager {
     this.save();
     this.emit();
   }
+
+  /** Show or hide all Texture Paint artwork on this texture without changing its source documents. */
+  setPaintVisible(g, visible) {
+    g.paintVisible = !!visible;
+    this.apply(g);
+    this.save();
+    this.emit();
+  }
+
+
 
   /** 0 (invisible) .. 1 (solid). While dragging pass commit=false; commit on release to save. */
   setOpacity(g, value, commit = true, which = 'texture', layer = g.layers[0]) {
@@ -490,7 +910,7 @@ export class TextureManager {
   }
 
   removeLayer(g, layer) {
-    for (const kind of ['layer', 'mask']) removeFile(this.fileKey(g, slotName(layer, kind))).catch(() => {});
+    for (const kind of ['layer', 'mask', 'maskBase', 'maskPaint']) removeFile(this.fileKey(g, slotName(layer, kind))).catch(() => {});
     disposeLayer(layer);
     g.layers = g.layers.filter((l) => l !== layer);
     if (!g.layers.length) g.layers.push(newLayer(g.nextId++));
@@ -513,17 +933,32 @@ export class TextureManager {
   resetGroup(g) {
     if (g.replace) this.clearFile(g, 'replace');
     for (const l of g.layers) {
-      for (const kind of ['layer', 'mask']) removeFile(this.fileKey(g, slotName(l, kind))).catch(() => {});
+      for (const kind of ['layer', 'mask', 'maskBase', 'maskPaint']) removeFile(this.fileKey(g, slotName(l, kind))).catch(() => {});
       disposeLayer(l);
     }
     g.layers = [newLayer(0)];
     g.nextId = 1;
     g.hidden = false;
+    g.paintVisible = true;
+    g.paintPreviewTarget = 'auto';
     g.opacity = 1;
     g.replaceOpacity = 1;
     g.hsl = newHsl();
     g.tint = newTint();
     g.replaceSpeed = 1;
+    g.paintData = emptyPaintData();
+    g.basePaintData = emptyPaintData();
+    g.replacePaintData = emptyPaintData();
+    g.basePaintLocked = true;
+    g.replacePaintLocked = true;
+    g.basePaintTexture?.dispose?.(); g.basePaintTexture = null; g.basePaintCanvas = null;
+    g.replacePaintTexture?.dispose?.(); g.replacePaintTexture = null; g.replacePaintCanvas = null;
+    g.replacePaintBaseMedia?.dispose?.(); g.replacePaintBaseMedia = null;
+    removeFile(this.fileKey(g, 'paintReplaceBase')).catch(() => {});
+    this.updatePaintTexture(g);
+    removeFile(this.paintKey(g)).catch(() => {});
+    removeFile(this.texturePaintKey(g, 'base')).catch(() => {});
+    removeFile(this.texturePaintKey(g, 'replace')).catch(() => {});
     this.apply(g);
     this.save();
     this.emit();
@@ -571,12 +1006,24 @@ export class TextureManager {
       const g = this.groups.find((x) => x.key === t.texture || x.label === t.texture);
       if (!g) continue;
       if (typeof t.hidden === 'boolean') g.hidden = t.hidden;
+      if (typeof t.paintVisible === 'boolean') g.paintVisible = t.paintVisible;
       if (typeof t.opacity === 'number') g.opacity = unit(t.opacity);
       if (typeof t.replaceOpacity === 'number') g.replaceOpacity = unit(t.replaceOpacity);
       if (t.hsl) g.hsl = cleanHsl(t.hsl);
       if (t.tint) g.tint = cleanTint(t.tint);
       if (typeof t.replaceSpeed === 'number') g.replaceSpeed = num(t.replaceSpeed, 0, 4, 1);
+      // Load replacement media before its paint document: changing the source
+      // intentionally clears old replacement artwork to avoid applying it to a new image.
       if (t.replace && !(await load(g, 'replace', t.replace))) return;
+      if (t.replacePaintBase) {
+        try { await this.syncFrozenReplacementBase(g, await getFile(t.replacePaintBase)); }
+        catch (err) { console.warn(`[textures] couldn't restore frozen replacement frame for ${g.label}:`, err); }
+      }
+      if (t.paint) { g.paintData = copyPaintData(t.paint); this.updatePaintTexture(g); saveFile(this.paintKey(g), copyPaintData(g.paintData)).catch(() => {}); }
+      if (t.basePaint) { g.basePaintData = copyPaintData(t.basePaint); saveFile(this.texturePaintKey(g, 'base'), copyPaintData(g.basePaintData)).catch(() => {}); }
+      if (t.replacePaint) { g.replacePaintData = copyPaintData(t.replacePaint); saveFile(this.texturePaintKey(g, 'replace'), copyPaintData(g.replacePaintData)).catch(() => {}); }
+      if (typeof t.basePaintLocked === 'boolean') g.basePaintLocked = t.basePaintLocked;
+      if (typeof t.replacePaintLocked === 'boolean') g.replacePaintLocked = t.replacePaintLocked;
 
       const specs = Array.isArray(t.layers)
         ? t.layers.slice(0, MAX_LAYERS)
@@ -585,7 +1032,7 @@ export class TextureManager {
           : [];
       if (Array.isArray(t.layers)) {
         for (const l of g.layers) {
-          for (const kind of ['layer', 'mask']) removeFile(this.fileKey(g, slotName(l, kind))).catch(() => {});
+          for (const kind of ['layer', 'mask', 'maskBase', 'maskPaint']) removeFile(this.fileKey(g, slotName(l, kind))).catch(() => {});
           disposeLayer(l);
         }
         g.layers = [];
@@ -602,6 +1049,8 @@ export class TextureManager {
         if (spec.mask && !(await load(g, 'mask', spec.mask, l))) return;
         if (typeof spec.on === 'boolean') l.on = spec.on && !!l.layer;
       }
+      this.updateSourcePaintTexture(g, 'base');
+      this.updateSourcePaintTexture(g, 'replace');
       this.apply(g);
     }
     this.save();
@@ -628,6 +1077,9 @@ export class TextureManager {
     for (const g of this.groups) {
       const t = {};
       if (g.hidden) t.hidden = true;
+      if (g.paintVisible === false) t.paintVisible = false;
+      if (g.basePaintLocked === false) t.basePaintLocked = false;
+      if (g.replacePaintLocked === false) t.replacePaintLocked = false;
       if (g.opacity !== 1) t.opacity = r2(g.opacity);
       if (g.replaceOpacity !== 1) t.replaceOpacity = r2(g.replaceOpacity);
       if (g.replaceSpeed !== 1) t.replaceSpeed = r2(g.replaceSpeed);
@@ -636,6 +1088,10 @@ export class TextureManager {
       if (g.replace) {
         const path = await grab(g, 'replace');
         if (path) t.replace = path;
+      }
+      if (g.replacePaintBaseMedia) {
+        const path = await grab(g, 'paintReplaceBase');
+        if (path) t.replacePaintBase = path;
       }
       const layers = [];
       for (const l of g.layers) {
@@ -647,6 +1103,9 @@ export class TextureManager {
         if (spec.layer) layers.push(spec);
       }
       if (layers.length) t.layers = layers;
+      if (hasPaint(g.paintData)) t.paint = copyPaintData(g.paintData);
+      if (hasPaint(g.basePaintData)) t.basePaint = copyPaintData(g.basePaintData);
+      if (hasPaint(g.replacePaintData)) t.replacePaint = copyPaintData(g.replacePaintData);
       if (Object.keys(t).length) textures.push({ texture: g.key, ...t });
     }
     return { textures, files };

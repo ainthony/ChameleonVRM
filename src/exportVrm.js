@@ -5,6 +5,7 @@ import { parseGlb, buildGlb, BinWriter, mergeGltf } from './glb.js';
 import { bakeImage, bakeLayered, canvasPng, hslActive, recolorLinear } from './recolor.js';
 import { MAX_LAYERS } from './flatMaterial.js';
 import { colorizeColor, recolorColor, tintActive, tintHs } from './textures.js';
+import { hasPaint } from './vectorPaint.js';
 
 /**
  * Export the current avatar as a .vrm that already contains the texture replacements and the props.
@@ -50,16 +51,17 @@ export function editsOf(g) {
     hidden: g.hidden,
     layers: on.filter((l) => l.mode === 'uv'),
     screenLayers: on.filter((l) => l.mode !== 'uv'),
+    paint: hasPaint(g.paintData) || hasPaint(g.basePaintData) || hasPaint(g.replacePaintData),
   };
 }
 export const isEdited = (g) => {
   const e = editsOf(g);
-  return e.replace || e.recolour || e.colorize || e.opacity || e.hidden || e.layers.length > 0 || e.screenLayers.length > 0;
+  return e.replace || e.recolour || e.colorize || e.opacity || e.hidden || e.layers.length > 0 || e.screenLayers.length > 0 || e.paint;
 };
 /** Everything kept: { replace, recolour, opacity, hidden, layers: [layer ids] } */
 export const defaultKeep = (g) => {
   const e = editsOf(g);
-  return { replace: true, recolour: true, colorize: true, opacity: true, hidden: true, layers: e.layers.map((l) => l.id) };
+  return { replace: true, recolour: true, colorize: true, opacity: true, hidden: true, paint: true, layers: e.layers.map((l) => l.id) };
 };
 
 /**
@@ -109,6 +111,8 @@ async function bakeTextures({ json, writer, textures, isVrm0, notes, options }) 
     const hsl = keep.recolour ? g.hsl : null;
     const recolour = hslActive(hsl);
     const layers = e.layers.filter((l) => keep.layers?.includes(l.id));
+    const paintOn = e.paint && keep.paint !== false && g.paintVisible !== false && !!g.paintCanvas && hasPaint(g.paintData);
+    const sourcePaintOn = e.paint && keep.paint !== false && g.paintVisible !== false && hasPaint(replaced ? g.replacePaintData : g.basePaintData);
     const alpha = (keep.opacity ? g.opacity : 1) * (replaced ? g.replaceOpacity : 1);
     const colourOnly = !g.map && !replaced;
     const tintOn = tintActive(g.tint) && keep.colorize !== false;
@@ -116,15 +120,20 @@ async function bakeTextures({ json, writer, textures, isVrm0, notes, options }) 
 
     // --- the image ---
     let textureIndex = g.map?.userData.gltfTexture;
-    const base = replaced ? g.replace.texture.image : g.map?.image;
-    if ((base && (replaced || recolour || tint)) || layers.length) {
-      const canvas = layers.length
+    const originalBase = replaced ? g.replace.texture.image : g.map?.image;
+    // Base/replacement edits are stored as editable documents, but a VRM has
+    // image textures only, so they are composed into the exported image here.
+    const sourcePaintCanvas = replaced ? g.replacePaintCanvas : g.basePaintCanvas;
+    const base = sourcePaintOn && sourcePaintCanvas ? sourcePaintCanvas : originalBase;
+    if ((base && (replaced || recolour || tint || sourcePaintOn)) || layers.length || paintOn) {
+      const canvas = layers.length || paintOn
         ? bakeLayered({
             base,
             hsl: colourOnly ? null : hsl,
             tint: colourOnly ? null : tint,
             max: maxSize,
             layers: layers.map((l) => ({ image: l.layer.texture.image, mask: l.mask?.texture.image, opacity: l.opacity })),
+            paint: paintOn ? g.paintCanvas : null,
           })
         : bakeImage(base, hsl, maxSize, tint);
       const png = await canvasPng(canvas);

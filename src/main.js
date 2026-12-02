@@ -1,3 +1,4 @@
+import { solveArm } from './limbs.js';
 import * as THREE from 'three';
 import { loadVRM, disposeVRM } from './avatar.js';
 import { applyFlatShading, screenSize, setLighting } from './flatMaterial.js';
@@ -25,6 +26,8 @@ import {
   relaxFace,
   restBody,
   relaxHands,
+  resetTrackedPose,
+  setTrackedTPose,
   settings,
 } from './tracking.js';
 import { loadPrefs, savePrefs, saveFile, loadFile, removeFile } from './storage.js';
@@ -35,6 +38,7 @@ import {
 } from './avatarLibrary.js';
 import { initAvatarPanel } from './avatarPanel.js';
 import { enhanceSliders } from './sliderNumber.js';
+import { enhanceDuals } from './rangeDual.js';
 import { History } from './history.js';
 import { confirmDialog } from './dialog.js';
 
@@ -46,7 +50,7 @@ const STALE_MS = 500; // treat a tracker as "lost" after this long without a res
 // ---------------------------------------------------------------- prefs ----
 const DEFAULT_VIEW = { yaw: 0, pitch: 0, x: 0, y: 0, zoom: 1 };
 const prefs = loadPrefs({
-  v: 3,
+  v: 5,
   lastAvatar: '',
   lighting: { tint: '#ffffff', gain: 1, hue: 0, sat: 1 },
   bg: '#00b140', // chroma green for OBS-style keying
@@ -57,11 +61,16 @@ const prefs = loadPrefs({
 });
 if (!prefs.exprEnabled || typeof prefs.exprEnabled !== 'object') prefs.exprEnabled = { ...settings.exprEnabled };
 // v3 changed what "mirror" means and added body/hand settings: drop stale direction flags.
-if (prefs.v !== 3) {
-  for (const k of ['mirror', 'swapBlink', 'swapHands', 'flipEyeX', 'flipEyeY', 'body', 'hands']) {
+if (prefs.v < 3) {
+  for (const k of ['mirror', 'swapBlink', 'flipEyeX', 'flipEyeY', 'body']) {
     prefs[k] = settings[k];
   }
   prefs.v = 3;
+}
+// v4: arms and fingers are automatic now (no checkboxes), and "swap hands" is gone.
+if (prefs.v < 4) {
+  prefs.arms = prefs.arms3d = prefs.hands = true;
+  prefs.v = 4;
 }
 Object.keys(settings).forEach((k) => (settings[k] = prefs[k]));
 const view = { ...DEFAULT_VIEW, ...prefs.view };
@@ -148,8 +157,12 @@ if (prefs.bgImage) {
 }
 
 function resize() {
-  const w = window.innerWidth;
-  const h = window.innerHeight;
+  // The editor temporarily reparents the existing WebGL canvas into its live-model pane.
+  // Size the same renderer to that pane so the preview remains interactive and correctly proportioned.
+  const previewParent = canvas.parentElement?.classList.contains('ve-model-canvas-wrap') ? canvas.parentElement : null;
+  const rect = previewParent?.getBoundingClientRect();
+  const w = Math.max(1, Math.round(rect?.width || window.innerWidth));
+  const h = Math.max(1, Math.round(rect?.height || window.innerHeight));
   renderer.setSize(w, h, false);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
@@ -638,7 +651,7 @@ $('bg').addEventListener('input', (e) => {
   persist();
 });
 
-for (const key of ['mirror', 'swapBlink', 'swapHands', 'flipEyeX', 'flipEyeY', 'arms']) {
+for (const key of ['mirror', 'swapBlink', 'flipEyeX', 'flipEyeY']) {
   const box = $(key);
   box.checked = !!settings[key];
   box.addEventListener('change', () => {
@@ -692,12 +705,13 @@ gain.addEventListener('input', () => { settings.torsoGain = +gain.value; });
 gain.addEventListener('change', persist);
 
 // Eye and mouth limits: plain sliders bound straight to the settings
-for (const [id, key] of [['eyeGain', 'eyeGain'], ['mouthMax', 'mouthMax'], ['limA', 'limA'], ['limI', 'limI'], ['limU', 'limU'], ['limE', 'limE'], ['limO', 'limO']]) {
+for (const [id, key] of [['eyeGain', 'eyeGain'], ['mouthMax', 'mouthMax'], ['limA', 'limA'], ['limI', 'limI'], ['limU', 'limU'], ['limE', 'limE'], ['limO', 'limO'], ['minA', 'minA'], ['minI', 'minI'], ['minU', 'minU'], ['minE', 'minE'], ['minO', 'minO'], ['mouthDead', 'mouthDead']]) {
   const el = $(id);
   el.value = settings[key];
   el.addEventListener('input', () => { settings[key] = +el.value; });
   el.addEventListener('change', persist);
 }
+enhanceDuals();
 $('mouthBlend').checked = settings.mouthBlend;
 $('mouthBlend').addEventListener('change', (e) => {
   settings.mouthBlend = e.target.checked;
@@ -869,23 +883,39 @@ initTexturePanel({
   showAllBtn: $('tx-showall'),
   manager: textures,
   toast,
+  previewCanvas: canvas,
+  resizePreview: resize,
+  texturesPanel: $('panel-textures'),
+  getCameraState: () => tracking,
+  onToggleCamera: async (nextOn) => {
+    if (nextOn) {
+      if (!tracking) await startCamera();
+    } else {
+      stopCamera({ preservePose: true });
+    }
+  },
+  onResetPosition: resetVectorPreviewPosition,
+  onTPose: setVectorPreviewTPose,
 });
 
 // --------------------------------------------------------------- camera ----
 const video = $('cam');
 let tracker = null;
 let tracking = false;
+let trackingPoseFrozen = false;
 
 async function syncOptionalTrackers() {
-  if (!tracker) return;
+  if (!tracker) return null;
   try {
     if (settings.body) await tracker.enablePose();
     else tracker.disablePose();
     if (settings.hands) await tracker.enableHands();
     else tracker.disableHands();
+    return null;
   } catch (err) {
-    console.error(err);
-    toast(`Couldn't start body/hand tracking: ${err.message}`, 8000);
+    // Face tracking is independent; an optional pose/hand model must not prevent it.
+    console.error('[tracking] optional body/hand tracker failed:', err);
+    return err;
   }
 }
 
@@ -897,8 +927,8 @@ for (const key of ['body', 'hands']) {
     persist();
     if (tracker) {
       toast(box.checked ? 'Loading tracker…' : 'Tracker off.', box.checked ? 0 : 2000);
-      await syncOptionalTrackers();
-      if (box.checked) toast('Ready.');
+      const err = await syncOptionalTrackers();
+      if (box.checked) toast(err ? `Optional tracking unavailable: ${err.message}` : 'Ready.');
     }
   });
 }
@@ -909,6 +939,7 @@ function setCamUI(on) {
   camBtn.setAttribute('aria-pressed', String(on));
   camBtn.title = camBtn.ariaLabel = on ? 'Stop camera' : 'Start camera';
   hydrateIcons(camBtn.parentElement);
+  window.dispatchEvent(new CustomEvent('chameleon-camera-state', { detail: { on: !!on, frozen: trackingPoseFrozen } }));
 }
 let camBusy = false;
 
@@ -928,25 +959,60 @@ async function refreshCameras() {
 navigator.mediaDevices?.addEventListener?.('devicechange', refreshCameras);
 refreshCameras();
 
+async function waitForVideoFrame(el, timeoutMs = 10000) {
+  if (el.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && el.videoWidth > 0) return;
+  await new Promise((resolve, reject) => {
+    let timer;
+    const cleanup = () => {
+      clearTimeout(timer);
+      el.removeEventListener('loadeddata', check);
+      el.removeEventListener('error', fail);
+    };
+    const check = () => {
+      if (el.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && el.videoWidth > 0) {
+        cleanup();
+        resolve();
+      }
+    };
+    const fail = () => {
+      cleanup();
+      reject(new Error('The camera opened but did not provide a video frame. Check that another app is not using it.'));
+    };
+    el.addEventListener('loadeddata', check);
+    el.addEventListener('error', fail, { once: true });
+    timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('Timed out waiting for the camera video. Check camera permission and close other apps using the webcam.'));
+    }, timeoutMs);
+    check();
+  });
+}
+
 /** Open the chosen camera (falls back to the default one if it has gone away). */
 async function openStream() {
-  const size = { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 30 } };
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error('Camera access is unavailable. Open ChameleonVRM on localhost or HTTPS and allow camera permission in your browser.');
+  }
+  const size = { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } };
   const get = (v) => navigator.mediaDevices.getUserMedia({ video: { ...size, ...v }, audio: false });
   let stream;
   if (settings.cameraId) {
     try {
       stream = await get({ deviceId: { exact: settings.cameraId } });
     } catch (err) {
-      if (!['OverconstrainedError', 'NotFoundError'].includes(err.name)) throw err;
+      if (!['OverconstrainedError', 'NotFoundError', 'NotReadableError', 'AbortError'].includes(err.name)) throw err;
       settings.cameraId = '';
       persist();
-      toast('That camera isn\'t available any more; using the default one.', 4000);
+      toast('The selected camera is unavailable; trying the default camera.', 4000);
     }
   }
   stream ??= await get({ facingMode: 'user' });
   video.srcObject?.getTracks().forEach((t) => t.stop());
   video.srcObject = stream;
+  video.muted = true;
+  video.playsInline = true;
   await video.play();
+  await waitForVideoFrame(video);
   await refreshCameras(); // device names only appear once permission is granted
 }
 
@@ -977,27 +1043,83 @@ async function startCamera() {
     await openStream();
     tracker ??= await Tracker.create();
     tracker.setLevel(level);
-    await syncOptionalTrackers();
+
+    // Start face tracking immediately. Pose/hand models are optional and can be
+    // much larger or slower to fetch; never let them hold up face tracking startup.
+    trackingPoseFrozen = false;
     tracking = true;
     setCamUI(true);
-    toast('Tracking started.');
+    toast('Face tracking started. Looking for your face…', 5000);
+    syncOptionalTrackers().then((optionalTrackerError) => {
+      if (tracking && optionalTrackerError) {
+        toast(`Face tracking is running, but body/hand tracking is unavailable: ${optionalTrackerError.message}`, 9000);
+      }
+    });
+    // Distinguish a running camera from a model that is not finding a face.
+    const startAt = performance.now();
+    setTimeout(() => {
+      if (!tracking || !tracker || tracker.faceAt >= startAt) return;
+      toast('Camera is running, but no face has been detected yet. Face the camera, improve the lighting, and check the browser console if this continues.', 8000);
+    }, 6000);
   } catch (err) {
-    console.error(err);
+    console.error('[camera] start failed:', err);
     video.srcObject?.getTracks().forEach((t) => t.stop());
     video.srcObject = null;
-    toast(`Couldn't start tracking: ${err.message}`, 8000);
+    toast(`Couldn't start camera/tracking: ${err.message}`, 10000);
   } finally {
     camBusy = false;
     camBtn.disabled = false;
   }
 }
 
-function stopCamera() {
-  tracking = false; // the loop relaxes the avatar back to its idle pose
+function stopCamera({ preservePose = false } = {}) {
+  tracking = false;
+  // Texture Paint can stop the webcam without sending the rig back to idle.
+  // The renderer leaves all tracked bones/expressions untouched while frozen.
+  trackingPoseFrozen = !!preservePose;
   video.srcObject?.getTracks().forEach((t) => t.stop());
   video.srcObject = null;
   setCamUI(false);
-  toast('Camera off.', 2000);
+  toast(preservePose ? 'Camera off. Avatar pose frozen.' : 'Camera off.', 2000);
+}
+
+function setVectorPreviewTPose() {
+  // A T-pose is a deliberate pose, so stop tracking and leave the rig frozen there.
+  if (tracking) stopCamera({ preservePose: true });
+  else {
+    trackingPoseFrozen = true;
+    video.srcObject?.getTracks().forEach((t) => t.stop());
+    video.srcObject = null;
+    setCamUI(false);
+  }
+  resetPositionCalibration();
+  if (vrm) {
+    setTrackedTPose(vrm);
+    vrm.scene.updateMatrixWorld(true);
+    frameAvatar();
+  }
+  toast('Avatar moved to a T-pose. Camera remains off.', 3000);
+}
+
+function resetVectorPreviewPosition() {
+  // Reset is deliberately a pose reset, not just a camera zoom reset. Stop
+  // tracking first so the next render frame cannot immediately overwrite it.
+  if (tracking) stopCamera({ preservePose: true });
+  else {
+    trackingPoseFrozen = true;
+    video.srcObject?.getTracks().forEach((t) => t.stop());
+    video.srcObject = null;
+    setCamUI(false);
+  }
+  resetPositionCalibration();
+  if (vrm) {
+    vrm.humanoid?.resetNormalizedPose?.();
+    resetTrackedPose(vrm);
+    vrm.scene.updateMatrixWorld(true);
+    frameAvatar();
+  }
+  resetView();
+  toast('Avatar returned to its original resting pose and view. Camera remains off.', 3500);
 }
 
 camBtn.addEventListener('click', () => {
@@ -1164,7 +1286,7 @@ renderer.setAnimationLoop(() => {
 
       // Body: tracked arms/torso when available, otherwise the arms-down rest pose.
       if (settings.body && tracker.pose && now - tracker.poseAt < STALE_MS) {
-        applyPoseRig(vrm, tracker.pose);
+        applyPoseRig(vrm, tracker.pose, settings.hands && tracker.handLm && now - tracker.handsAt < STALE_MS ? tracker.hands : null);
       } else {
         restBody(vrm);
       }
@@ -1175,7 +1297,7 @@ renderer.setAnimationLoop(() => {
       } else {
         relaxHands(vrm);
       }
-    } else {
+    } else if (!trackingPoseFrozen) {
       relaxFace(vrm);
       restBody(vrm);
       relaxHands(vrm);
@@ -1221,4 +1343,4 @@ renderer.setAnimationLoop(() => {
 bootAvatar();
 
 // Test/debug handle: only exists when the page is opened with #debug.
-if (location.hash === '#debug') window.__chameleon = { textures, props, settings, get vrm() { return vrm; } };
+if (location.hash === '#debug') window.__chameleon = { textures, props, settings, solveArm, get vrm() { return vrm; } };
