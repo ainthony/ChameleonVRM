@@ -1,0 +1,32 @@
+{
+  "name": "ChameleonVRM Starter Brushes",
+  "source": "David Revoy (Deevad), Krita brushes 2025-01",
+  "sourceUrl": "https://www.davidrevoy.com/article1060/krita-brushes-2025-01-bundle",
+  "license": "CC0-1.0",
+  "targetPresetCount": 22,
+  "selection": [
+    "Airbrush",
+    "Basic Size Fill Area",
+    "Basic Oval Brush",
+    "Basic Size Pressure",
+    "Thin Basic Details",
+    "Pencil H Sketch",
+    "Mechanical Pencil Detail",
+    "Thin Brush Textured",
+    "Thin Brush Regular",
+    "Thin Brush Hard Edge Textured",
+    "Thin Brush Pointy",
+    "Bristle Flat Glazing",
+    "Bristle Tilt Modeling",
+    "Rough Rake Textured",
+    "Textured Crease Update",
+    "Thick Dry Canvas",
+    "Textured Chaotic Irregular",
+    "Canvas Rub Texture",
+    "Dry Scratch Texture",
+    "Splatters Light",
+    "Textured Big Sponge",
+    "Textured Random Noise"
+  ],
+  "installation": "The verified native Krita bundle is included at public/resources/brushes/deevad-bundle_25.01.bundle. npm run dev/build verifies it and Texture Paint installs the curated native .kpp presets automatically into IndexedDB on first use. No manual download or install UI is required."
+}

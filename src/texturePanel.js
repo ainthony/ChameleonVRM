@@ -25,7 +25,7 @@ function h(tag, props = {}, ...kids) {
  * The left-hand texture panel: one row per texture on the model, each with
  * Hide, Replace and Effect (spray / follow-UV layer + mask) controls.
  */
-export function initTexturePanel({ list, filter, count, showAllBtn, manager, toast, previewCanvas = null, resizePreview = () => {}, getBase = () => 'avatar', texturesPanel = document.querySelector('#panel-textures'), getCameraState = () => false, onToggleCamera = async () => {}, onResetPosition = () => {}, onTPose = () => {} }) {
+export function initTexturePanel({ list, filter, count, showAllBtn, manager, toast, previewCanvas = null, resizePreview = () => {}, getBase = () => 'avatar', texturesPanel = document.querySelector('#panel-textures'), getCameraState = () => false, onToggleCamera = async () => {}, onResetPosition = () => {}, onTPose = () => {}, getAnimationsPaused = () => false, onToggleAnimations = () => {} }) {
   let activeVectorEditor = null;
   let vectorEditorSession = false;
   let restoreTexturePanelHidden = true;
@@ -44,6 +44,7 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
     const editor = openVectorEditor({
       group: g, manager, toast, previewCanvas, resizePreview, texturesPanel,
       getCameraState, onToggleCamera, onResetPosition, onTPose,
+      getAnimationsPaused, onToggleAnimations,
       startInMaskMode: !!options.startInMaskMode,
       maskTargetLayer: options.maskTargetLayer ?? null,
       onSwitchTexture: (nextGroup, nextOptions) => launchVectorEditor(nextGroup, nextOptions),
@@ -65,11 +66,14 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
 
   const empty = h('p', { class: 'tx-empty' }, 'Load a model to see its textures.');
 
+  function maskHasEditableChanges(layer) { return !!layer && (hasPaint(layer.maskPaintData) || !!layer.maskBase?.file || !!layer.maskPaintTexture); }
+
   function pick(g, slot, layer) {
     const input = h('input', { type: 'file', accept: MEDIA_ACCEPT });
     input.addEventListener('change', async () => {
       const file = input.files?.[0];
       if (!file) return;
+      if (slot === 'mask' && maskHasEditableChanges(layer) && !window.confirm('Replace this mask source? Its editable mask artwork and saved starting frame will be discarded. The current source mask is kept unchanged unless you confirm. Continue?')) return;
       toast(`Loading ${file.name}…`, 0);
       try {
         const media = await manager.setFile(g, slot, file, layer);
@@ -91,7 +95,10 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
       media
         ? [
             h('span', { class: 'fn', title: media.name }, media.animated ? icon('film') : null, media.name),
-            h('button', { type: 'button', class: 'x', title: 'Remove', 'aria-label': `Remove ${label}`, onclick: () => manager.clearFile(g, slot, layer) }, icon('x')),
+            h('button', { type: 'button', class: 'x', title: 'Remove', 'aria-label': `Remove ${label}`, onclick: () => {
+              if (slot === 'mask' && maskHasEditableChanges(layer) && !window.confirm('Remove this mask source and all editable mask artwork for this effect layer? This cannot be undone.')) return;
+              manager.clearFile(g, slot, layer);
+            } }, icon('x')),
           ]
         : null
     );
@@ -197,7 +204,13 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
       opacityRow(g, 'effect', !l.layer, l),
       speedRow(g, 'layer', l.layer, l),
       fileRow(g, 'Mask', l.mask, 'mask', l),
-      h('button', { type: 'button', class: 'draw-mask-btn', disabled: !l.layer, title: l.layer ? `Paint an editable UV mask for Follow UV layer ${i + 1}` : 'Add an effect texture before drawing its mask', onclick: () => launchVectorEditor(g, { startInMaskMode: true, maskTargetLayer: l }) }, 'Draw Mask'),
+      h('label', { class: 'sw mask-invert-toggle', title: 'Reverse the mask: black reveals the effect and white hides it.' },
+        h('input', { type: 'checkbox', checked: !!l.maskInverted, disabled: !l.mask && !l.maskPaintTexture && !l.maskBase && !hasPaint(l.maskPaintData), onchange: (ev) => manager.setMaskInverted(g, ev.target.checked, l) }),
+        'Invert mask'),
+      h('button', { type: 'button', class: 'draw-mask-btn', disabled: !l.layer, title: l.layer ? `Paint an editable UV mask for Follow UV layer ${i + 1}` : 'Add an effect texture before drawing its mask', onclick: () => {
+        if (l.mask?.animated && !l.maskPaintTexture && !window.confirm('This mask is animated. Entering Draw Mask captures its current frame for editable painting, so the painted result will be static. The original animated source is preserved and can be restored with Clear mask artwork. Continue?')) return;
+        launchVectorEditor(g, { startInMaskMode: true, maskTargetLayer: l });
+      } }, 'Draw Mask'),
       h(
         'label',
         { class: 'sw' },

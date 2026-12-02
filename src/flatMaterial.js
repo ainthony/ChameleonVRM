@@ -124,6 +124,7 @@ function makeFlat(original) {
     fx[`uOn${i}`] = { value: 0 };
     fx[`uMode${i}`] = { value: 0 }; // 0 = UV, 1 = screen
     fx[`uHasMask${i}`] = { value: 0 };
+    fx[`uInvertMask${i}`] = { value: 0 };
     fx[`uAlpha${i}`] = { value: 1 };
   }
   m.userData.fx = fx;
@@ -138,7 +139,7 @@ function makeFlat(original) {
       Object.assign(shader.uniforms, fx);
       const range = [...Array(MAX_LAYERS).keys()];
       const decls = range
-        .map((i) => `uniform sampler2D uLayer${i}; uniform sampler2D uMask${i}; uniform float uOn${i}; uniform float uMode${i}; uniform float uHasMask${i}; uniform float uAlpha${i};`)
+        .map((i) => `uniform sampler2D uLayer${i}; uniform sampler2D uMask${i}; uniform float uOn${i}; uniform float uMode${i}; uniform float uHasMask${i}; uniform float uInvertMask${i}; uniform float uAlpha${i};`)
         .join('\n');
       common += `\nuniform vec2 uRes;\nuniform float uBaseAlpha;\nuniform vec3 uHsl;\nuniform vec3 uTint;\nuniform sampler2D uPaint;\nuniform float uPaintOn;
 vec3 colorize( vec3 c ) {
@@ -166,9 +167,11 @@ vec3 recolor( vec3 c ) {
          if ( uOn${i} > 0.5 ) {
            vec2 uv${i} = uMode${i} > 0.5 ? screenUv : vMapUv;
            vec4 layer${i} = texture2D( uLayer${i}, uv${i} );
+           vec4 maskSample${i} = texture2D( uMask${i}, vMapUv );
            float k${i} = uHasMask${i} > 0.5
-             ? clamp( dot( texture2D( uMask${i}, vMapUv ).rgb, vec3( 0.2126, 0.7152, 0.0722 ) ), 0.0, 1.0 )
+             ? clamp( dot( maskSample${i}.rgb, vec3( 0.2126, 0.7152, 0.0722 ) ) * maskSample${i}.a, 0.0, 1.0 )
              : 1.0;
+           if ( uHasMask${i} > 0.5 && uInvertMask${i} > 0.5 ) k${i} = 1.0 - k${i};
            col = mix( col, layer${i}.rgb, k${i} * layer${i}.a * uAlpha${i} );
          }`
         )
@@ -189,7 +192,7 @@ vec3 recolor( vec3 c ) {
     }
     shader.fragmentShader = frag.replace('#include <common>', `#include <common>\n${common}`);
   };
-  m.customProgramCacheKey = () => (m.map ? 'flat-fx-v8-paint' : 'flat-plain-v2');
+  m.customProgramCacheKey = () => (m.map ? 'flat-fx-v10-mask-invert-alpha-paint' : 'flat-plain-v2');
   return m;
 }
 

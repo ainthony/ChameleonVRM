@@ -1,5 +1,21 @@
 # Changelog
 
+## Krita brush preset compatibility (experimental)
+
+- Added native `.kpp` preset metadata import and `.bundle` resource-pack import while retaining the original preset files in the local brush library.
+- Added browser rendering for Krita Pixel Brush auto tips and predefined bitmap tips, with GIMP GBR and GIH brush-tip dependencies. GIH constant, incremental, random, pressure, and angle frame-selection modes are mapped into brush dabs.
+- Corrected GBR v1/v2 header parsing and resolved KPP `requiredBrushFile` / `requiredBrushFilesList` dependencies.
+- Mapped Krita size, opacity, flow, spacing, pressure sensor curves, and supported rotation inputs. Unsupported brush engines are disabled with an explanation; Pixel Brush presets using unsupported features display partial-compatibility warnings.
+- Added a brush preview, imported-resource removal, Pointer Events pen pressure/tilt/twist handling, and coalesced stylus samples.
+- Draw Mask uses a grayscale-only brush palette from black to white while sharing the imported brush library.
+- This browser renderer is an initial compatibility layer for common Pixel Brush presets, not the complete Krita C++ engine; specialized engines and some advanced settings are not yet reproduced.
+
+## Follow UV mask inversion
+
+- Added a per-effect-layer **Invert mask** control. It complements the effective grayscale mask without changing the imported source or editable mask document.
+- Applied inversion consistently in the live material shader and the VRM texture-baking pipeline.
+- Persisted the inversion flag in browser state, avatar snapshots, and undo/redo restoration.
+
 ## Camera tracking hotfix
 
 - Start face tracking without waiting for optional pose/hand model downloads.
@@ -26,3 +42,60 @@ First release.
 - Added locked-by-default Original Texture and Replacement Texture source targets inside Texture Paint. Their artwork remains as editable vector/image/brush documents until export.
 - Unlocking an animated replacement warns that the current frame will be captured and the edited result will become static; use a Follow UV layer to preserve animation.
 - Persist the captured replacement frame alongside its editable artwork and include it in avatar presets.
+
+## Non-destructive Follow UV masks
+
+- Keep the imported mask source, editable mask document, and generated live mask preview as separate data.
+- Preserve source-mask grayscale luminance and transparency when creating an editable starting snapshot.
+- Warn before editing animated masks; capture one still frame for editing while keeping the original animated source recoverable.
+- Confirm before replacing or removing a mask that has editable artwork.
+- Keep brush, eraser, vector, and image operations in creation order so later white artwork can reveal areas hidden by earlier eraser strokes.
+- Use the generated mask preview for live material display and bake the result only into final image/VRM exports; never overwrite the source mask during editor use.
+
+
+## Krita starter brush library
+
+- Added automatic preparation of a curated 22-preset native Krita `.kpp` starter collection from David Revoy's CC0 2025-01 brush bundle.
+- The downloaded bundle is verified against the author's published SHA-256 and its internal author/license metadata is checked before it is kept.
+- Added first-use installation into IndexedDB while preserving user-imported brushes and preventing duplicate installation.
+- Added an attribution/license note and curated preset manifest under `public/resources/brushes/`.
+- Added a force-refresh environment switch for maintainers.
+- Offline startup remains available with the existing built-in brushes; `npm run prepare-brushes` retries the optional starter pack download.
+
+## Krita starter brush discovery fix
+
+- Added an explicit **Install 22 Starter Brushes** flow in the Texture Paint brush library.
+- Added a direct link to David Revoy's official CC0 starter ZIP and browser-side SHA-256 plus embedded author/license verification.
+- The importer now accepts the author's outer `.zip` and unwraps the nested Krita `.bundle` before reading presets and brush-tip dependencies.
+- Fixed stale/partial IndexedDB install markers so a previous incomplete installation cannot suppress a full 22-preset repair.
+- The UI now reports how many starter presets are installed and how many are supported by the current browser renderer.
+
+
+## Krita starter bundle verification update
+- Added the verified Deevad 25.01 native `.bundle` resource to `public/resources/brushes/`.
+- Fixed XML 1.0-invalid control bytes embedded in some Krita preset PatternMD5 metadata before browser XML parsing; original `.kpp` resources remain preserved unchanged.
+- Added `png_brush` to the supported Pixel Brush tip types.
+- Bundle import now reports/skips an individual unreadable preset instead of aborting the entire pack.
+
+
+## Brush Library usability update
+
+- Removed the manual starter-pack install button and official download link from Texture Paint; the verified Krita bundle is prepared from the project and loaded automatically.
+- Switching brush presets now retains the current brush size while applying the selected preset's tip, hardness, flow, opacity, spacing and supported dynamics.
+- Removed the manual starter-brush install button and external download link; the embedded CC0 bundle is loaded automatically.
+- Brush preset switching now preserves the current brush size while changing the selected preset's other supported settings.
+
+
+## Texture Paint animation pause control
+
+- Added a **Pause Animations / Resume Animations** control to the Texture Paint header.
+- Reuses the existing global animation-freeze state for animated textures and props rather than creating a separate playback controller.
+- Keeps the Texture Paint control synchronized with the main toolbar pause button, including when either control is used while the editor is open.
+- The paused state is reflected when Texture Paint is opened and the control is removed from the shared event stream when the editor closes.
+
+## Added – Krita-brushed vector paths
+
+- Pen paths can use the selected Krita-compatible brush while retaining editable Bézier anchors and handles.
+- Selected brush paths can be restyled live with the brush size, hardness, flow, opacity, spacing, pressure-size and pressure-opacity controls.
+- The brush preset and its tip dependency reference are saved in the non-destructive paint document.
+- Brush paths render in Texture Paint, Follow UV masks, PNG/VRM output, and SVG export (with the brush appearance embedded as a raster pass while path geometry stays vector).

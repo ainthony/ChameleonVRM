@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { loadMedia } from './media.js';
 import { loadFile, saveFile, removeFile } from './storage.js';
 import { whiteTexture, MAX_LAYERS } from './flatMaterial.js';
-import { copyPaintData, emptyPaintData, hasPaint, imageSize, renderArtwork } from './vectorPaint.js';
+import { copyPaintData, emptyPaintData, hasPaint, imageSize, renderArtwork, renderMaskBase } from './vectorPaint.js';
 
 /**
  * Everything the texture panel can do to a model.
@@ -54,13 +54,16 @@ export function colorizeColor(c, t) {
   c.lerpColors(src, c, t.amount);
 }
 
-export const newLayer = (id) => ({ id, on: false, mode: 'screen', opacity: 1, speed: 1, layer: null, mask: null, maskBase: null, maskPaintData: null });
+export const newLayer = (id) => ({ id, on: false, mode: 'screen', opacity: 1, speed: 1, layer: null, mask: null, maskBase: null, maskPaintData: null, maskPaintTexture: null, maskInverted: false });
 /** Storage name of a file slot. Layer 0 keeps the original names ('layer', 'mask') so older saves still load. */
 const slotName = (layer, kind) => (kind === 'replace' ? 'replace' : layer.id === 0 ? kind : `${kind}${layer.id}`);
 const disposeLayer = (l) => {
+  l._maskEditRevision = (l._maskEditRevision ?? 0) + 1;
   l.layer?.dispose();
-  l.mask?.dispose();
-  l.maskBase?.dispose();
+  const uniqueMedia = new Set([l.mask, l.maskBase]);
+  for (const media of uniqueMedia) media?.dispose?.();
+  l.maskPaintTexture?.dispose?.();
+  l.maskPaintTexture = null;
 };
 
 function resizePaintDocument(input, width, height) {
@@ -129,18 +132,7 @@ export class TextureManager {
         }
         for (const layer of group.layers ?? []) {
           if (!layer.maskPaintData?.layers?.some((paintLayer) => paintLayer.objects?.some((object) => object.type === 'image'))) continue;
-          const rebuild = async () => {
-            try { await layer._maskBasePersistPromise; } catch { /* use the best available base */ }
-            const base = layer.maskBase?.texture?.image ?? layer.mask?.texture?.image ?? null;
-            const [w, h] = imageSize(base, 2048);
-            const canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h;
-            const ctx = canvas.getContext('2d');
-            if (base) { try { ctx.drawImage(base, 0, 0, w, h); } catch { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, w, h); } }
-            else { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, w, h); }
-            ctx.drawImage(renderArtwork(layer.maskPaintData, w, h, { mask: true }), 0, 0);
-            this.setPaintMaskCanvas(group, layer, canvas, true);
-          };
-          rebuild().catch((err) => console.warn('[textures] mask image layer preview update failed:', err));
+          this.rebuildPaintMaskPreview(group, layer).catch((err) => console.warn('[textures] mask image layer preview update failed:', err));
         }
       }
     });
@@ -253,7 +245,7 @@ export class TextureManager {
     try {
       const state = {};
       for (const g of this.groups) {
-        const custom = g.layers.length > 1 || g.layers[0].id !== 0 || g.layers.some((l) => l.on || l.mode !== 'screen' || l.opacity !== 1 || l.speed !== 1 || hasPaint(l.maskPaintData) || !!l.maskBase?.file);
+        const custom = g.layers.length > 1 || g.layers[0].id !== 0 || g.layers.some((l) => l.on || l.mode !== 'screen' || l.opacity !== 1 || l.speed !== 1 || l.maskInverted || hasPaint(l.maskPaintData) || !!l.maskBase?.file);
         if (g.hidden || g.paintVisible === false || g.basePaintLocked === false || g.replacePaintLocked === false || g.opacity !== 1 || g.replaceOpacity !== 1 || g.replaceSpeed !== 1 || hslActive(g.hsl) || tintActive(g.tint) || custom) {
           state[g.key] = {
             hidden: g.hidden,
@@ -266,7 +258,7 @@ export class TextureManager {
             tint: { ...g.tint },
             replaceSpeed: g.replaceSpeed,
             nextId: g.nextId,
-            layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, opacity: l.opacity, speed: l.speed })),
+            layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, opacity: l.opacity, speed: l.speed, maskInverted: !!l.maskInverted })),
           };
         }
       }
@@ -297,7 +289,7 @@ export class TextureManager {
       replaceSpeed: g.replaceSpeed,
       nextId: g.nextId,
       replace: g.replace?.file ?? null,
-      layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, opacity: l.opacity, speed: l.speed, layer: l.layer?.file ?? null, mask: l.mask?.file ?? null, maskBase: l.maskBase?.file ?? null, maskPaintData: l.maskPaintData ? copyPaintData(l.maskPaintData) : null })),
+      layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, opacity: l.opacity, speed: l.speed, maskInverted: !!l.maskInverted, layer: l.layer?.file ?? null, mask: l.mask?.file ?? null, maskBase: l.maskBase?.file ?? null, maskPaintData: l.maskPaintData ? copyPaintData(l.maskPaintData) : null })),
     }));
   }
 
@@ -356,18 +348,24 @@ export class TextureManager {
       const old = g.layers;
       const next = s.layers.map((ls) => {
         const l = old.find((x) => x.id === ls.id) ?? newLayer(ls.id);
-        Object.assign(l, { on: ls.on, mode: ls.mode, opacity: ls.opacity, speed: ls.speed, maskPaintData: ls.maskPaintData ? copyPaintData(ls.maskPaintData) : null });
+        Object.assign(l, { on: ls.on, mode: ls.mode, opacity: ls.opacity, speed: ls.speed, maskInverted: !!ls.maskInverted, maskPaintData: ls.maskPaintData ? copyPaintData(ls.maskPaintData) : null });
         return l;
       });
       for (const l of old) {
         if (next.includes(l)) continue;
+        this.queueMaskPaintCleanup(g, l).catch((err) => console.warn('[textures] removed layer mask cleanup failed:', err));
         disposeLayer(l);
-        for (const kind of ['layer', 'mask', 'maskBase', 'maskPaint']) removeFile(this.fileKey(g, slotName(l, kind))).catch(() => {});
+        for (const kind of ['layer', 'mask']) removeFile(this.fileKey(g, slotName(l, kind))).catch(() => {});
       }
       g.layers = next;
       await this.syncSlot(g, 'replace', g.layers[0], s.replace);
       await this.syncFrozenReplacementBase(g, s.replacePaintBase ?? null);
       for (let i = 0; i < next.length; i++) {
+        next[i]._maskEditRevision = (next[i]._maskEditRevision ?? 0) + 1;
+        this.clearPaintMaskPreview(g, next[i], false);
+        await this.queueMaskPaintCleanup(g, next[i]).catch(() => {});
+        next[i].maskBase?.dispose?.();
+        next[i].maskBase = null;
         await this.syncSlot(g, 'layer', next[i], s.layers[i].layer);
         await this.syncSlot(g, 'mask', next[i], s.layers[i].mask);
         await this.syncSlot(g, 'maskBase', next[i], s.layers[i].maskBase ?? null);
@@ -375,6 +373,8 @@ export class TextureManager {
         else removeFile(this.fileKey(g, slotName(next[i], 'maskPaint'))).catch(() => {});
         next[i].layer?.setSpeed?.(next[i].speed);
         next[i].mask?.setSpeed?.(next[i].speed);
+        await this.restoreLegacyMaskSource(next[i]);
+        await this.rebuildPaintMaskPreview(g, next[i]);
       }
       g.replace?.setSpeed?.(g.replaceSpeed);
       this.updatePaintTexture(g);
@@ -422,6 +422,7 @@ export class TextureManager {
           mode: l.mode === 'uv' ? 'uv' : 'screen',
           opacity: unit(l.opacity),
           speed: num(l.speed, 0, 4, 1),
+          maskInverted: !!l.maskInverted,
         }));
         g.nextId = Math.max(Number.isInteger(s.nextId) ? s.nextId : 0, ...g.layers.map((l) => l.id + 1));
       }
@@ -456,6 +457,10 @@ export class TextureManager {
       if (savedFrozenReplacementBase) {
         try { await this.syncFrozenReplacementBase(g, savedFrozenReplacementBase); }
         catch (err) { console.warn(`[textures] couldn't restore frozen replacement frame for ${g.label}:`, err); }
+      }
+      for (const layer of g.layers) {
+        await this.restoreLegacyMaskSource(layer);
+        await this.rebuildPaintMaskPreview(g, layer);
       }
       this.updatePaintTexture(g);
       this.updateSourcePaintTexture(g, 'base');
@@ -526,8 +531,9 @@ export class TextureManager {
         fx[`uOn${i}`].value = l ? 1 : 0;
         fx[`uMode${i}`].value = l?.mode === 'screen' ? 1 : 0;
         fx[`uLayer${i}`].value = l?.layer.texture ?? whiteTexture();
-        fx[`uMask${i}`].value = l?.mask?.texture ?? whiteTexture();
-        fx[`uHasMask${i}`].value = l?.mask ? 1 : 0;
+        fx[`uMask${i}`].value = l?.maskPaintTexture ?? l?.mask?.texture ?? whiteTexture();
+        fx[`uHasMask${i}`].value = l && (l.mask || l.maskPaintTexture) ? 1 : 0;
+        fx[`uInvertMask${i}`].value = l?.maskInverted && (l.mask || l.maskPaintTexture) ? 1 : 0;
         fx[`uAlpha${i}`].value = l ? l.opacity : 1;
       }
     }
@@ -565,11 +571,13 @@ export class TextureManager {
       // Choosing/replacing a source mask starts a fresh editable mask document.
       // Restores pass persistChoice=false and retain their saved base/document.
       if (kind === 'mask' && persistChoice) {
+        layer._maskEditRevision = (layer._maskEditRevision ?? 0) + 1;
         layer.maskBase?.dispose?.();
         layer.maskBase = null;
+        layer.maskPaintTexture?.dispose?.();
+        layer.maskPaintTexture = null;
         layer.maskPaintData = null;
-        removeFile(this.fileKey(g, slotName(layer, 'maskBase'))).catch(() => {});
-        removeFile(this.fileKey(g, slotName(layer, 'maskPaint'))).catch(() => {});
+        this.queueMaskPaintCleanup(g, layer).catch((err) => console.warn('[textures] mask cleanup failed:', err));
       }
     }
   }
@@ -729,71 +737,160 @@ export class TextureManager {
     this.save();
   }
 
-  /** Persist the editable mask document separately from the generated grayscale preview PNG. */
-  persistPaintMaskDocument(g, layer, data) {
-    if (!g || !layer || !data) return;
-    layer.maskPaintData = copyPaintData(data);
-    saveFile(this.fileKey(g, slotName(layer, 'maskPaint')), copyPaintData(layer.maskPaintData))
-      .catch((err) => console.warn('[textures] editable mask document save failed:', err));
-    this.save();
+  /**
+   * Serialize mask-source/document cleanup behind any in-flight IndexedDB writes.
+   * This prevents a late save from resurrecting a mask after the user replaces,
+   * clears, or removes that mask.
+   */
+  queueMaskPaintCleanup(g, layer) {
+    if (!g || !layer) return Promise.resolve();
+    const previousCleanup = layer._maskBaseCleanupPromise;
+    const pendingBase = layer._maskBasePersistPromise;
+    const pendingDocument = layer._maskDocumentPersistPromise;
+    layer._maskBasePersistPromise = null;
+    layer._maskBasePersistRevision = null;
+    layer._maskDocumentPersistPromise = null;
+    const baseKey = this.fileKey(g, slotName(layer, 'maskBase'));
+    const documentKey = this.fileKey(g, slotName(layer, 'maskPaint'));
+    const task = Promise.allSettled([previousCleanup, pendingBase, pendingDocument]).then(async () => {
+      await Promise.all([removeFile(baseKey), removeFile(documentKey)]);
+    });
+    const cleanup = task.finally(() => {
+      if (layer._maskBaseCleanupPromise === cleanup) layer._maskBaseCleanupPromise = null;
+    });
+    layer._maskBaseCleanupPromise = cleanup;
+    return cleanup;
   }
 
-  /** Keep the original/imported mask separate so reopening the editor never uses its own flattened preview as the base. */
-  async persistPaintMaskBase(g, layer, canvas) {
-    if (!g || !layer || !canvas || layer.maskBase?.file) return Promise.resolve();
-    if (layer._maskBasePersistPromise) return layer._maskBasePersistPromise;
-    layer._maskBasePersistPromise = (async () => {
+  /** Persist the editable mask document. The generated preview is runtime-only and is never saved over the imported mask. */
+  persistPaintMaskDocument(g, layer, data, expectedRevision = layer?._maskEditRevision ?? 0) {
+    if (!g || !layer || !data || expectedRevision !== (layer._maskEditRevision ?? 0)) return Promise.resolve(false);
+    const document = copyPaintData(data);
+    if (layer._maskBaseCleanupPromise) {
+      return layer._maskBaseCleanupPromise.catch(() => {}).then(() => this.persistPaintMaskDocument(g, layer, document, expectedRevision));
+    }
+    if (expectedRevision !== (layer._maskEditRevision ?? 0)) return Promise.resolve(false);
+    layer.maskPaintData = document;
+    const key = this.fileKey(g, slotName(layer, 'maskPaint'));
+    const write = hasPaint(layer.maskPaintData)
+      ? saveFile(key, copyPaintData(layer.maskPaintData))
+      : removeFile(key);
+    const pending = Promise.resolve(write).catch((err) => {
+      console.warn('[textures] editable mask document save failed:', err);
+      throw err;
+    }).finally(() => {
+      if (layer._maskDocumentPersistPromise === pending) layer._maskDocumentPersistPromise = null;
+    });
+    layer._maskDocumentPersistPromise = pending;
+    this.save();
+    return pending;
+  }
+
+  /** Store the immutable grayscale starting mask separately from editable vector/raster operations. */
+  persistPaintMaskBase(g, layer, canvas, expectedRevision = layer?._maskEditRevision ?? 0) {
+    if (!g || !layer || !canvas || expectedRevision !== (layer._maskEditRevision ?? 0)) return Promise.resolve(false);
+    const revision = expectedRevision;
+    if (layer._maskBaseCleanupPromise) {
+      return layer._maskBaseCleanupPromise.catch(() => {}).then(() => this.persistPaintMaskBase(g, layer, canvas, expectedRevision));
+    }
+    if (layer._maskBasePersistPromise) {
+      if (layer._maskBasePersistRevision === revision) return layer._maskBasePersistPromise;
+      return layer._maskBasePersistPromise.catch(() => {}).then(() => this.persistPaintMaskBase(g, layer, canvas, expectedRevision));
+    }
+    if (layer.maskBase?.file) return Promise.resolve();
+    const key = this.fileKey(g, slotName(layer, 'maskBase'));
+    const pending = (async () => {
       const blob = await new Promise((resolve, reject) => canvas.toBlob((value) => value ? resolve(value) : reject(new Error('Could not save the original mask base.')), 'image/png'));
       const file = new File([blob], `mask-base-${layer.id}.png`, { type: 'image/png' });
       const media = await loadMedia(file);
       media.file = file;
+      if (revision !== (layer._maskEditRevision ?? 0)) { media.dispose?.(); return; }
       layer.maskBase?.dispose?.();
       layer.maskBase = media;
-      await saveFile(this.fileKey(g, slotName(layer, 'maskBase')), file);
+      await saveFile(key, file);
+      if (revision !== (layer._maskEditRevision ?? 0)) {
+        if (layer.maskBase === media) {
+          layer.maskBase = null;
+          media.dispose?.();
+          await removeFile(key).catch(() => {});
+        } else media.dispose?.();
+        return;
+      }
       this.save();
     })().catch((err) => {
       console.warn('[textures] original mask base save failed:', err);
       throw err;
-    }).finally(() => { layer._maskBasePersistPromise = null; });
-    return layer._maskBasePersistPromise;
+    }).finally(() => {
+      if (layer._maskBasePersistPromise === pending) {
+        layer._maskBasePersistPromise = null;
+        layer._maskBasePersistRevision = null;
+      }
+    });
+    layer._maskBasePersistRevision = revision;
+    layer._maskBasePersistPromise = pending;
+    return pending;
   }
 
-  /** Apply a hand-painted grayscale mask to one existing texture-effect layer. White reveals the effect; black hides it. */
-  async setPaintMaskCanvas(g, layer, canvas, commit = false) {
-    if (!layer || !canvas) return;
-    if (!layer.mask?._vectorCanvas) {
-      layer.mask?.dispose?.();
-      const texture = new THREE.CanvasTexture(canvas);
-      texture.colorSpace = THREE.SRGBColorSpace;
-      texture.flipY = false;
-      texture.needsUpdate = true;
-      layer.mask = {
-        texture,
-        kind: 'image',
-        animated: false,
-        _vectorCanvas: true,
-        update() {},
-        dispose() { texture.dispose(); },
-      };
+  /** Install a runtime-only CanvasTexture for the edited mask. The user's imported mask remains untouched in layer.mask. */
+  setPaintMaskCanvas(g, layer, canvas) {
+    if (!g || !layer || !canvas) return;
+    if (!layer.maskPaintTexture) {
+      layer.maskPaintTexture = new THREE.CanvasTexture(canvas);
+      layer.maskPaintTexture.colorSpace = THREE.SRGBColorSpace;
+      layer.maskPaintTexture.flipY = false;
     } else {
-      layer.mask.texture.image = canvas;
-      layer.mask.texture.needsUpdate = true;
+      layer.maskPaintTexture.image = canvas;
     }
+    layer.maskPaintTexture.needsUpdate = true;
     this.apply(g);
     this.emit();
-    if (commit) {
-      // Don't persist a flattened mask preview until the unmodified source mask is safely stored.
-      try { await layer._maskBasePersistPromise; } catch { /* keep the editable document even if its optional base PNG fails */ }
-      const maskKey = this.fileKey(g, slotName(layer, 'mask'));
-      const modelSig = this.sig;
-      canvas.toBlob((blob) => {
-        if (!blob) return;
-        const file = new File([blob], `painted-mask-${layer.id}.png`, { type: 'image/png' });
-        layer.mask.file = file;
-        saveFile(maskKey, file).catch((err) => console.warn('[textures] mask save failed:', err));
-        if (this.sig === modelSig && this.groups.includes(g)) this.save();
-      }, 'image/png');
+  }
+
+  clearPaintMaskPreview(g, layer, refresh = true) {
+    if (!layer?.maskPaintTexture) return;
+    layer.maskPaintTexture.dispose();
+    layer.maskPaintTexture = null;
+    if (refresh && g) { this.apply(g); this.emit(); }
+  }
+
+  /** Remove editable changes and restore the untouched imported mask (including its animation, if any). */
+  clearPaintMaskEdits(g, layer) {
+    if (!g || !layer) return;
+    layer._maskEditRevision = (layer._maskEditRevision ?? 0) + 1;
+    this.clearPaintMaskPreview(g, layer, false);
+    layer.maskBase?.dispose?.();
+    layer.maskBase = null;
+    layer.maskPaintData = null;
+    this.queueMaskPaintCleanup(g, layer).catch((err) => console.warn('[textures] mask cleanup failed:', err));
+    this.apply(g);
+    this.save();
+    this.emit();
+  }
+
+  /** Migrate masks saved by older builds, which overwrote the imported source with a painted-mask PNG. */
+  async restoreLegacyMaskSource(layer) {
+    if (!layer?.mask?.file?.name?.startsWith('painted-mask-') || !layer.maskBase?.file) return;
+    const media = await loadMedia(layer.maskBase.file);
+    media.file = layer.maskBase.file;
+    layer.mask?.dispose?.();
+    layer.mask = media;
+  }
+
+  /** Rebuild the runtime mask preview from the original mask snapshot plus editable operations. */
+  async rebuildPaintMaskPreview(g, layer) {
+    if (!g || !layer || !hasPaint(layer.maskPaintData)) {
+      if (g && layer) this.clearPaintMaskPreview(g, layer, false);
+      return;
     }
+    try { await layer._maskBasePersistPromise; } catch { /* rebuild from the most reliable source available */ }
+    const source = layer.maskBase?.texture?.image ?? layer.mask?.texture?.image ?? null;
+    const doc = copyPaintData(layer.maskPaintData);
+    const [fallbackW, fallbackH] = imageSize(source, 4096);
+    const w = Math.max(1, Number(doc.canvasWidth) || fallbackW);
+    const h = Math.max(1, Number(doc.canvasHeight) || fallbackH);
+    const canvas = renderMaskBase(source, w, h);
+    canvas.getContext('2d').drawImage(renderArtwork(doc, w, h, { mask: true }), 0, 0);
+    this.setPaintMaskCanvas(g, layer, canvas);
   }
 
   // ---------------------------------------------------- user-facing actions ----
@@ -877,6 +974,15 @@ export class TextureManager {
     this.emit();
   }
 
+  /** Invert the effective grayscale mask without modifying its source or editable paint document. */
+  setMaskInverted(g, inverted, layer = g.layers[0]) {
+    if (!g || !layer) return;
+    layer.maskInverted = !!inverted;
+    this.apply(g);
+    this.save();
+    this.emit();
+  }
+
   /** kind: 'replace' | 'layer' | 'mask'. Resolves to the media (check .note for warnings). */
   async setFile(g, kind, file, layer = g.layers[0]) {
     const media = await loadMedia(file);
@@ -910,7 +1016,8 @@ export class TextureManager {
   }
 
   removeLayer(g, layer) {
-    for (const kind of ['layer', 'mask', 'maskBase', 'maskPaint']) removeFile(this.fileKey(g, slotName(layer, kind))).catch(() => {});
+    this.queueMaskPaintCleanup(g, layer).catch((err) => console.warn('[textures] removed layer mask cleanup failed:', err));
+    for (const kind of ['layer', 'mask']) removeFile(this.fileKey(g, slotName(layer, kind))).catch(() => {});
     disposeLayer(layer);
     g.layers = g.layers.filter((l) => l !== layer);
     if (!g.layers.length) g.layers.push(newLayer(g.nextId++));
@@ -932,11 +1039,15 @@ export class TextureManager {
 
   resetGroup(g) {
     if (g.replace) this.clearFile(g, 'replace');
+    const cleanupById = new Map();
     for (const l of g.layers) {
-      for (const kind of ['layer', 'mask', 'maskBase', 'maskPaint']) removeFile(this.fileKey(g, slotName(l, kind))).catch(() => {});
+      cleanupById.set(l.id, this.queueMaskPaintCleanup(g, l));
+      for (const kind of ['layer', 'mask']) removeFile(this.fileKey(g, slotName(l, kind))).catch(() => {});
       disposeLayer(l);
     }
-    g.layers = [newLayer(0)];
+    const firstLayer = newLayer(0);
+    if (cleanupById.has(0)) firstLayer._maskBaseCleanupPromise = cleanupById.get(0);
+    g.layers = [firstLayer];
     g.nextId = 1;
     g.hidden = false;
     g.paintVisible = true;
@@ -1030,23 +1141,43 @@ export class TextureManager {
         : t.layer || t.mask || t.mode || typeof t.on === 'boolean' || typeof t.effectOpacity === 'number'
           ? [{ layer: t.layer, mask: t.mask, mode: t.mode, on: t.on, opacity: t.effectOpacity }]
           : [];
+      let layerCleanupById = new Map();
       if (Array.isArray(t.layers)) {
         for (const l of g.layers) {
-          for (const kind of ['layer', 'mask', 'maskBase', 'maskPaint']) removeFile(this.fileKey(g, slotName(l, kind))).catch(() => {});
+          layerCleanupById.set(l.id, this.queueMaskPaintCleanup(g, l));
+          for (const kind of ['layer', 'mask']) removeFile(this.fileKey(g, slotName(l, kind))).catch(() => {});
           disposeLayer(l);
         }
         g.layers = [];
         g.nextId = 0;
       }
-      specs.forEach((spec, i) => (g.layers[i] ??= newLayer(g.nextId++)));
+      specs.forEach((spec, i) => {
+        if (!g.layers[i]) {
+          const fresh = newLayer(g.nextId++);
+          const cleanup = layerCleanupById.get(fresh.id);
+          if (cleanup) fresh._maskBaseCleanupPromise = cleanup;
+          g.layers[i] = fresh;
+        }
+      });
       if (!g.layers.length) g.layers.push(newLayer(g.nextId++));
       for (const [i, spec] of specs.entries()) {
         const l = g.layers[i];
+        if (l._maskBaseCleanupPromise) {
+          await l._maskBaseCleanupPromise.catch(() => {});
+          l._maskBaseCleanupPromise = null;
+        }
         if (spec.mode) l.mode = spec.mode === 'uv' ? 'uv' : 'screen';
         if (typeof spec.opacity === 'number') l.opacity = unit(spec.opacity);
         if (typeof spec.speed === 'number') l.speed = num(spec.speed, 0, 4, 1);
         if (spec.layer && !(await load(g, 'layer', spec.layer, l))) return;
         if (spec.mask && !(await load(g, 'mask', spec.mask, l))) return;
+        if (spec.maskBase && !(await load(g, 'maskBase', spec.maskBase, l))) return;
+        if (spec.maskPaint) {
+          l.maskPaintData = copyPaintData(spec.maskPaint);
+          saveFile(this.fileKey(g, slotName(l, 'maskPaint')), copyPaintData(l.maskPaintData)).catch(() => {});
+          await this.restoreLegacyMaskSource(l);
+          await this.rebuildPaintMaskPreview(g, l);
+        }
         if (typeof spec.on === 'boolean') l.on = spec.on && !!l.layer;
       }
       this.updateSourcePaintTexture(g, 'base');
@@ -1100,6 +1231,8 @@ export class TextureManager {
         if (l.opacity !== 1) spec.opacity = r2(l.opacity);
         if (l.speed !== 1) spec.speed = r2(l.speed);
         if (l.mask) spec.mask = await grab(g, slotName(l, 'mask'));
+        if (l.maskBase?.file) spec.maskBase = await grab(g, slotName(l, 'maskBase'));
+        if (hasPaint(l.maskPaintData)) spec.maskPaint = copyPaintData(l.maskPaintData);
         if (spec.layer) layers.push(spec);
       }
       if (layers.length) t.layers = layers;
