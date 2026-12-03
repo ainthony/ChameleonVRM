@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - gpu-surface-paint-v2
+      - surface-paint-realtime-v3
   workflow_dispatch:
 
 permissions:
@@ -30,7 +31,7 @@ jobs:
           mkdir -p release
           git archive --format=zip --output=release/ChameleonVRM-3d-paint-system.zip HEAD
           test -s release/ChameleonVRM-3d-paint-system.zip
-      - name: Upload ZIP and production build
+      - name: Upload source ZIP
         uses: actions/upload-artifact@v4
         with:
           name: ChameleonVRM-3d-paint-system
