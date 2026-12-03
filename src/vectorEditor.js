@@ -1257,6 +1257,16 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   function anchorForUv(uvPoint) {
     return surfaceAnchorFromUv?.(g, uvPoint.x, uvPoint.y, width, height) ?? null;
   }
+  function transformedPointForSurface(object, point) {
+    const angle = (Number(object?.rotation) || 0) * Math.PI / 180;
+    if (!angle || !object?.points?.length) return point;
+    const xs = object.points.map((entry) => entry.x), ys = object.points.map((entry) => entry.y);
+    const cx = (Math.min(...xs) + Math.max(...xs)) * 0.5;
+    const cy = (Math.min(...ys) + Math.max(...ys)) * 0.5;
+    const dx = point.x - cx, dy = point.y - cy;
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    return { x: cx + dx * cos - dy * sin, y: cy + dx * sin + dy * cos };
+  }
   function surfaceAnchorAtUv(baseAnchor, uvPoint) {
     const mapped = anchorForUv(uvPoint);
     if (mapped) return mapped;
@@ -1273,14 +1283,14 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   function refreshSurfaceAnchors(object) {
     if (!surfaceAnchorFromUv || object?.type !== 'path') return;
     for (const point of object.points ?? []) {
-      const anchor = anchorForUv(point);
+      const anchor = anchorForUv(transformedPointForSurface(object, point));
       if (anchor) point.surfaceAnchor = anchor;
       if (point.in) {
-        const handle = anchorForUv(point.in);
+        const handle = anchorForUv(transformedPointForSurface(object, point.in));
         if (handle) point.surfaceInAnchor = handle;
       }
       if (point.out) {
-        const handle = anchorForUv(point.out);
+        const handle = anchorForUv(transformedPointForSurface(object, point.out));
         if (handle) point.surfaceOutAnchor = handle;
       }
     }
@@ -1346,6 +1356,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     if (to.surfaceAnchor) to.surfaceInAnchor = surfaceAnchorAtUv(to.surfaceAnchor, q2);
     const insertAt = index + 1;
     points.splice(insertAt, 0, point);
+    if (surfacePaintMode) refreshSurfaceAnchors(object);
     selectedId = object.id;
     selectedPointIndex = insertAt;
     object.variableWidth ||= !object.brush;
@@ -1966,7 +1977,6 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
           pt[opposite === 'in' ? 'surfaceInAnchor' : 'surfaceOutAnchor'] = surfaceAnchorAtUv(nextAnchor, pt[opposite]);
         }
       }
-      if (surfacePaintMode) refreshSurfaceAnchors(obj);
       gesture.last = p; if (surfacePaintMode) updateSurfacePaintPreview(false); else if (maskMode) refreshMaskOutput(false); requestSurfaceEditorDraw();
     } else if (gesture.kind === 'resize') {
       const obj = layer.objects.find((x) => x.id === selectedId); if (!obj) return;
