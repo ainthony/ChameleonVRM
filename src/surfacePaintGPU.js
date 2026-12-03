@@ -202,6 +202,8 @@ export class SurfacePaintGPU {
     this.previewScale = Math.min(1, 2048 / Math.max(textureWidth, textureHeight));
     const targetWidth = Math.max(1, Math.round(textureWidth * this.previewScale));
     const targetHeight = Math.max(1, Math.round(textureHeight * this.previewScale));
+    this.targetWidth = targetWidth;
+    this.targetHeight = targetHeight;
     if (!erase) {
       if (!this.uvRenderTarget) {
         this.uvRenderTarget = new THREE.WebGLRenderTarget(targetWidth, targetHeight, {
@@ -324,15 +326,15 @@ export class SurfacePaintGPU {
       && (previous.surfaceAnchor.meshKey || previous.surfaceAnchor.meshUuid)
         === (sample.surfaceAnchor.meshKey || sample.surfaceAnchor.meshUuid)
     );
-    const uvDistance = previous?.uv && sample.uv
+    const uvDistance = !this.erase && previous?.uv && sample.uv
       ? Math.hypot(
-          (sample.uv.x - previous.uv.x) * this.uvRenderTarget.width,
-          (sample.uv.y - previous.uv.y) * this.uvRenderTarget.height,
+          (sample.uv.x - previous.uv.x) * (this.targetWidth || 1),
+          (sample.uv.y - previous.uv.y) * (this.targetHeight || 1),
         )
       : 0;
     const uvSpacing = Math.max(1, this.nativeSize * this.brushSpacing * this.previewScale);
     // The surface editor splits clear UV-island jumps; avoid interpolating across them here too.
-    const continuousUv = sameSurfaceMesh && uvDistance < Math.max(24, Math.max(this.uvRenderTarget.width, this.uvRenderTarget.height) * 0.15);
+    const continuousUv = !this.erase && sameSurfaceMesh && uvDistance < Math.max(24, Math.max(this.targetWidth || 1, this.targetHeight || 1) * 0.15);
     const uvSteps = previous && continuousUv && uvDistance > uvSpacing
       ? Math.min(64, Math.ceil(uvDistance / uvSpacing))
       : 1;
@@ -344,6 +346,9 @@ export class SurfacePaintGPU {
     const start = this.count;
     for (let step = 1; step <= steps; step++) {
       const t = step / steps;
+      const p0 = Number(previous?.pressure ?? pressure) || 1;
+      const p1 = Number(pressure) || 1;
+      const press = Math.max(0.05, Math.min(1, p0 + (p1 - p0) * t));
       const lerp = (a, b) => a + (b - a) * t;
       const p = previous
         ? {
@@ -365,7 +370,7 @@ export class SurfacePaintGPU {
         this.positions[i * 3] = p.x + nx * 0.0015;
         this.positions[i * 3 + 1] = p.y + ny * 0.0015;
         this.positions[i * 3 + 2] = p.z + nz * 0.0015;
-        const sizePressure = this.evaluateSensorCurve(pressure, this.pressureSizeCurve);
+        const sizePressure = this.evaluateSensorCurve(press, this.pressureSizeCurve);
         this.sizes[i] = this.baseSize * (this.pressureSize ? (0.18 + sizePressure * 0.82) : 1);
         this.opacities[i] = this.baseOpacity;
       }
@@ -377,9 +382,9 @@ export class SurfacePaintGPU {
         this.uvPositions[i * 3 + 1] = uv.y * 2 - 1;
         this.uvPositions[i * 3 + 2] = 0;
         const textureSize = this.nativeSize * this.previewScale;
-        const sizePressure = this.evaluateSensorCurve(pressure, this.pressureSizeCurve);
-        const opacityPressure = this.evaluateSensorCurve(pressure, this.pressureOpacityCurve);
-        const flowPressure = this.evaluateSensorCurve(pressure, this.pressureFlowCurve);
+        const sizePressure = this.evaluateSensorCurve(press, this.pressureSizeCurve);
+        const opacityPressure = this.evaluateSensorCurve(press, this.pressureOpacityCurve);
+        const flowPressure = this.evaluateSensorCurve(press, this.pressureFlowCurve);
         this.uvSizes[i] = textureSize * (this.pressureSize ? (0.18 + sizePressure * 0.82) : 1);
         this.uvOpacities[i] = this.baseOpacity
           * (this.pressureOpacity ? opacityPressure : 1)
