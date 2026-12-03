@@ -172,10 +172,12 @@ export class SurfacePaintGPU {
     this.pendingUvStart = null;
     this.pendingUvEnd = 0;
     this.uvFlushScheduled = false;
+    this.strokeGeneration = 0;
   }
 
   begin({ color = '#ffffff', opacity = 1, brush = {}, erase = false, textureWidth = 1024, textureHeight = 1024 } = {}) {
     this.clear();
+    this.strokeGeneration += 1;
     this.active = true;
     this.erase = !!erase;
     this.points.visible = this.erase;
@@ -442,7 +444,9 @@ export class SurfacePaintGPU {
     this.pendingUvEnd = Math.max(this.pendingUvEnd, start + count);
     if (this.uvFlushScheduled) return;
     this.uvFlushScheduled = true;
+    const generation = this.strokeGeneration;
     requestAnimationFrame(() => {
+      if (generation !== this.strokeGeneration) return;
       this.uvFlushScheduled = false;
       this.flushPendingUvPaint();
     });
@@ -469,12 +473,15 @@ export class SurfacePaintGPU {
     this.uvGeometry.setDrawRange(start, count);
     const previousTarget = this.renderer.getRenderTarget();
     const previousAutoClear = this.renderer.autoClear;
-    this.renderer.setRenderTarget(this.uvRenderTarget);
-    this.renderer.autoClear = false;
-    this.renderer.render(this.uvScene, this.uvCamera);
-    this.renderer.setRenderTarget(previousTarget);
-    this.renderer.autoClear = previousAutoClear;
-    this.uvGeometry.setDrawRange(0, 0);
+    try {
+      this.renderer.setRenderTarget(this.uvRenderTarget);
+      this.renderer.autoClear = false;
+      this.renderer.render(this.uvScene, this.uvCamera);
+    } finally {
+      this.renderer.setRenderTarget(previousTarget);
+      this.renderer.autoClear = previousAutoClear;
+      this.uvGeometry.setDrawRange(0, 0);
+    }
   }
 
   flushCapacity() {
@@ -495,6 +502,7 @@ export class SurfacePaintGPU {
   }
 
   end() {
+    this.strokeGeneration += 1;
     this.active = false;
     this.points.visible = false;
     this.uvPoints.visible = false;
@@ -511,6 +519,7 @@ export class SurfacePaintGPU {
   }
 
   clear() {
+    this.strokeGeneration += 1;
     this.count = 0;
     this.geometry.setDrawRange(0, 0);
     this.uvGeometry.setDrawRange(0, 0);
