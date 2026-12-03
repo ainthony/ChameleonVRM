@@ -110,15 +110,26 @@ const surfaceMaterialSetCache = new WeakMap();
 let surfacePaintModeActive = false;
 let visibleSurfaceMeshes = [];
 let surfaceMeshByUuid = new Map();
+let surfaceMeshByKey = new Map();
+function surfaceMeshKey(object) {
+  const path = [];
+  for (let node = object; node && node !== avatarRoot; node = node.parent) {
+    const index = node.parent?.children.indexOf(node) ?? 0;
+    path.push(`${encodeURIComponent(node.name || node.type || 'node')}#${index}`);
+  }
+  return path.reverse().join('/');
+}
 let surfaceMeshCacheDirty = true;
 function rebuildSurfaceMeshCache() {
   visibleSurfaceMeshes = [];
   surfaceMeshByUuid = new Map();
+  surfaceMeshByKey = new Map();
   if (avatarRoot) avatarRoot.traverse((object) => {
     if (!object.isMesh || !object.geometry?.attributes?.uv) return;
     for (let parent = object; parent; parent = parent.parent) if (parent.visible === false) return;
     visibleSurfaceMeshes.push(object);
     surfaceMeshByUuid.set(object.uuid, object);
+    surfaceMeshByKey.set(surfaceMeshKey(object), object);
   });
   surfaceMeshCacheDirty = false;
 }
@@ -176,6 +187,7 @@ function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) 
       screen: { x: rectX, y: rectY },
       surfaceAnchor: {
         meshUuid: object.uuid,
+        meshKey: surfaceMeshKey(object),
         faceIndex: hit.faceIndex,
         vertices: [hit.face.a, hit.face.b, hit.face.c],
         barycentric,
@@ -193,7 +205,7 @@ function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) 
 function projectSurfaceAnchor(anchor) {
   if (!anchor?.meshUuid || !Array.isArray(anchor.vertices) || !Array.isArray(anchor.barycentric)) return null;
   if (surfaceMeshCacheDirty) rebuildSurfaceMeshCache();
-  const object = surfaceMeshByUuid.get(anchor.meshUuid);
+  const object = surfaceMeshByUuid.get(anchor.meshUuid) || (anchor.meshKey ? surfaceMeshByKey.get(anchor.meshKey) : null);
   if (!object?.geometry?.attributes?.position) return null;
   object.updateWorldMatrix(true, false);
   const vertices = anchor.vertices;
