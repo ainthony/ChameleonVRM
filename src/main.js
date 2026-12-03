@@ -1249,6 +1249,7 @@ initTexturePanel({
   onSurfacePaintModeChange: setSurfacePaintModeActive,
   surfaceRaycast: raycastSurfaceUv,
   surfaceProject: projectSurfaceAnchor,
+  surfaceAnchorFromUv,
   onSurfacePreviewStart: (options, group) => {
     surfacePaintGPU.begin(options, group?.key ?? null);
     if (!options.erase) textures.setLivePaintTexture(group, surfacePaintGPU.uvRenderTarget?.texture ?? null);
