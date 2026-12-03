@@ -168,6 +168,9 @@ export class SurfacePaintGPU {
     this.tipHasTransparency = false;
     this.lastSample = null;
     this.forceFullUpload = false;
+    this.pendingUvStart = null;
+    this.pendingUvEnd = 0;
+    this.uvFlushScheduled = false;
   }
 
   begin({ color = '#ffffff', opacity = 1, brush = {}, erase = false, textureWidth = 1024, textureHeight = 1024 } = {}) {
@@ -222,7 +225,9 @@ export class SurfacePaintGPU {
       this.renderer.autoClear = previousAutoClear;
       this.uvPoints.visible = true;
     }
-    this.uvFlushCount = 0;
+    this.pendingUvStart = null;
+    this.pendingUvEnd = 0;
+    this.uvFlushScheduled = false;
     this.loadTip(brush.tipDataUrl || null, brush);
   }
 
@@ -361,7 +366,7 @@ export class SurfacePaintGPU {
       this.opacityAttribute.needsUpdate = true;
       this.forceFullUpload = false;
       this.geometry.setDrawRange(0, this.count);
-      if (!this.erase && this.uvRenderTarget) this.flushUvPaint(start, uploaded);
+      if (!this.erase && this.uvRenderTarget) this.scheduleUvFlush(start, uploaded);
     }
     this.lastScreen = sample.screen || this.lastScreen;
     this.lastSample = {
@@ -373,24 +378,36 @@ export class SurfacePaintGPU {
       surfaceAnchor: sample.surfaceAnchor || null,
     };
   }
+  scheduleUvFlush(start, count) {
+    if (!count || !this.uvRenderTarget) return;
+    if (this.pendingUvStart == null) this.pendingUvStart = start;
+    this.pendingUvEnd = Math.max(this.pendingUvEnd, start + count);
+    if (this.uvFlushScheduled) return;
+    this.uvFlushScheduled = true;
+    requestAnimationFrame(() => {
+      this.uvFlushScheduled = false;
+      this.flushPendingUvPaint();
+    });
+  }
+  flushPendingUvPaint() {
+    if (this.pendingUvStart == null || this.pendingUvEnd <= this.pendingUvStart) return;
+    const start = this.pendingUvStart;
+    const count = this.pendingUvEnd - start;
+    this.pendingUvStart = null;
+    this.pendingUvEnd = 0;
+    this.flushUvPaint(start, count);
+  }
   flushUvPaint(start, count) {
     if (!this.uvRenderTarget || !count) return;
     this.uvPositionAttribute.clearUpdateRanges();
     this.uvSizeAttribute.clearUpdateRanges();
     this.uvOpacityAttribute.clearUpdateRanges();
-    if (this.forceFullUpload) {
-      // Buffer rollover shifts old points, so refresh the retained prefix too.
-      this.uvPositionAttribute.needsUpdate = true;
-      this.uvSizeAttribute.needsUpdate = true;
-      this.uvOpacityAttribute.needsUpdate = true;
-    } else {
-      this.uvPositionAttribute.addUpdateRange(start * 3, count * 3);
-      this.uvSizeAttribute.addUpdateRange(start, count);
-      this.uvOpacityAttribute.addUpdateRange(start, count);
-      this.uvPositionAttribute.needsUpdate = true;
-      this.uvSizeAttribute.needsUpdate = true;
-      this.uvOpacityAttribute.needsUpdate = true;
-    }
+    this.uvPositionAttribute.addUpdateRange(start * 3, count * 3);
+    this.uvSizeAttribute.addUpdateRange(start, count);
+    this.uvOpacityAttribute.addUpdateRange(start, count);
+    this.uvPositionAttribute.needsUpdate = true;
+    this.uvSizeAttribute.needsUpdate = true;
+    this.uvOpacityAttribute.needsUpdate = true;
     this.uvGeometry.setDrawRange(start, count);
     const previousTarget = this.renderer.getRenderTarget();
     const previousAutoClear = this.renderer.autoClear;
@@ -400,10 +417,11 @@ export class SurfacePaintGPU {
     this.renderer.setRenderTarget(previousTarget);
     this.renderer.autoClear = previousAutoClear;
     this.uvGeometry.setDrawRange(0, 0);
-    this.uvFlushCount = this.count;
   }
 
   flushCapacity() {
+    // Preserve pending dabs before their source-buffer indices are shifted.
+    this.flushPendingUvPaint();
     // Retain the newest half if an exceptionally long stroke exceeds the dynamic buffer.
     const keep = Math.floor(this.capacity / 2);
     const offset = this.count - keep;
@@ -439,6 +457,9 @@ export class SurfacePaintGPU {
     this.lastScreen = null;
     this.lastSample = null;
     this.forceFullUpload = false;
+    this.pendingUvStart = null;
+    this.pendingUvEnd = 0;
+    this.uvFlushScheduled = false;
   }
 
   dispose() {
