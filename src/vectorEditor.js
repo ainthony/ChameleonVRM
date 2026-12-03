@@ -158,6 +158,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   const surfaceEventCoords = new WeakMap();
   let tool = startInMaskMode ? 'pen' : 'select';
   let selectedId = null;
+  let selectedPointIndex = null;
   let selectedLayerId = data.activeLayerId;
   let draft = null;
   let gesture = null;
@@ -646,6 +647,19 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   opacityInput.addEventListener('change', () => recordPropertyEdit());
   const rotateInput = h('input', { type: 'number', min: '-180', max: '180', step: '1', value: '0', class: 've-number', 'aria-label': 'Rotation in degrees' });
   rotateInput.addEventListener('change', () => updateSelected({ rotation: clamp(Number(rotateInput.value) || 0, -180, 180) }));
+  const pointSizeInput = h('input', { type: 'range', min: '1', max: '512', step: '1', value: '18', disabled: true, 'aria-label': 'Selected vector point size' });
+  pointSizeInput.addEventListener('input', () => {
+    const selected = selectedPathPoint();
+    if (!selected) return;
+    selected.point.size = clamp(Number(pointSizeInput.value) || 1, 1, 512);
+    selected.object.variableWidth = !selected.object.brush;
+    draw(); drawSurfaceOverlay();
+  });
+  pointSizeInput.addEventListener('change', () => recordPropertyEdit());
+  const smoothPointBtn = h('button', { type: 'button', class: 've-quick-action', disabled: true }, 'Make point curved');
+  smoothPointBtn.addEventListener('click', smoothSelectedPoint);
+  const sharpPointBtn = h('button', { type: 'button', class: 've-quick-action', disabled: true }, 'Make point sharp');
+  sharpPointBtn.addEventListener('click', sharpenSelectedPoint);
   const deleteObjectBtn = h('button', { type: 'button', class: 've-danger' }, 'Delete selected');
   deleteObjectBtn.addEventListener('click', deleteSelected);
   const propsPanel = h('aside', { class: 've-side' },
@@ -656,6 +670,9 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       h('label', { class: 've-field' }, 'Stroke width', h('div', { class: 've-range-row' }, widthInput, widthNumber)),
       h('label', { class: 've-field' }, 'Opacity', opacityInput),
       h('label', { class: 've-field' }, 'Rotation', rotateInput),
+      h('label', { class: 've-field' }, 'Selected point size', pointSizeInput),
+      smoothPointBtn, sharpPointBtn,
+      h('p', { class: 've-help' }, 'Double-click a path to insert another editable point. Curved points use Bézier handles; sharp points have collapsed handles. Point size changes blend smoothly along the curve.'),
       deleteObjectBtn),
     h('section', { class: 've-panel-group ve-brush-panel' }, h('h3', {}, 'Brush library · Krita'),
       brushPresetSelect, brushPreview, brushStatus, brushImportBtn, brushFileInput, brushRemoveBtn,
@@ -1165,6 +1182,113 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     Object.assign(obj, patch);
     commit({ history: options.history !== false });
   }
+  function selectedPathPoint() {
+    const object = activeLayer(data).objects.find((entry) => entry.id === selectedId && entry.type === 'path');
+    if (!object || !Number.isInteger(selectedPointIndex) || !object.points?.[selectedPointIndex]) return null;
+    return { object, point: object.points[selectedPointIndex] };
+  }
+  function setPointSmooth(point, smooth, object = null) {
+    if (!point) return;
+    if (!smooth) {
+      point.in = { x: point.x, y: point.y };
+      point.out = { x: point.x, y: point.y };
+      point.smooth = false;
+      delete point.surfaceInAnchor;
+      delete point.surfaceOutAnchor;
+      delete point.surfaceInScreen;
+      delete point.surfaceOutScreen;
+      return;
+    }
+    const path = object || selectedPathPoint()?.object;
+    const points = path?.points || [];
+    const index = points.indexOf(point);
+    const before = points[index > 0 ? index - 1 : (path?.closed ? points.length - 1 : index)];
+    const after = points[index < points.length - 1 ? index + 1 : (path?.closed ? 0 : index)];
+    let dx = (after?.x ?? point.x) - (before?.x ?? point.x);
+    let dy = (after?.y ?? point.y) - (before?.y ?? point.y);
+    let length = Math.hypot(dx, dy);
+    if (length < 0.001) { dx = 1; dy = 0; length = 1; }
+    const chord = Math.min(
+      Math.hypot(point.x - (before?.x ?? point.x), point.y - (before?.y ?? point.y)),
+      Math.hypot((after?.x ?? point.x) - point.x, (after?.y ?? point.y) - point.y),
+    );
+    const handleLength = Math.max(2, (Number.isFinite(chord) && chord > 0 ? chord : 24) / 3);
+    const hx = dx / length * handleLength, hy = dy / length * handleLength;
+    point.in = { x: point.x - hx, y: point.y - hy };
+    point.out = { x: point.x + hx, y: point.y + hy };
+    point.smooth = true;
+  }
+  function smoothSelectedPoint() {
+    const selected = selectedPathPoint();
+    if (!selected) return;
+    setPointSmooth(selected.point, true, selected.object);
+    recordPropertyEdit(); drawSurfaceOverlay(); renderProperties();
+  }
+  function sharpenSelectedPoint() {
+    const selected = selectedPathPoint();
+    if (!selected) return;
+    setPointSmooth(selected.point, false, selected.object);
+    recordPropertyEdit(); drawSurfaceOverlay(); renderProperties();
+  }
+  function surfaceAnchorAtUv(baseAnchor, uvPoint) {
+    const uv = baseAnchor?.uvVertices;
+    if (!baseAnchor || !Array.isArray(uv) || uv.length !== 3) return null;
+    const px = uvPoint.x / width, py = uvPoint.y / height;
+    const [a,b,c] = uv;
+    const denominator = (b[1]-c[1])*(a[0]-c[0]) + (c[0]-b[0])*(a[1]-c[1]);
+    if (Math.abs(denominator) < 1e-10) return null;
+    const w0 = ((b[1]-c[1])*(px-c[0]) + (c[0]-b[0])*(py-c[1])) / denominator;
+    const w1 = ((c[1]-a[1])*(px-c[0]) + (a[0]-c[0])*(py-c[1])) / denominator;
+    return { ...baseAnchor, barycentric: [w0, w1, 1-w0-w1], uv: { x:px, y:py } };
+  }
+  function insertPointOnPath(object, target, surfaceAnchor = null, screen = null) {
+    if (!object || object.type !== 'path' || object.points.length < 2) return false;
+    const points = object.points;
+    const segmentCount = points.length - 1 + (object.closed ? 1 : 0);
+    let best = null;
+    for (let index = 0; index < segmentCount; index++) {
+      const from = points[index], to = points[(index + 1) % points.length];
+      const c1 = from.out ?? { x:from.x, y:from.y }, c2 = to.in ?? { x:to.x, y:to.y };
+      for (let step = 1; step < 40; step++) {
+        const t = step / 40, u = 1-t;
+        const x = u*u*u*from.x + 3*u*u*t*c1.x + 3*u*t*t*c2.x + t*t*t*to.x;
+        const y = u*u*u*from.y + 3*u*u*t*c1.y + 3*u*t*t*c2.y + t*t*t*to.y;
+        const distance = Math.hypot(x-target.x, y-target.y);
+        if (!best || distance < best.distance) best = { index, t, distance, from, to, c1, c2 };
+      }
+    }
+    if (!best || best.distance > Math.max(16, width / 120)) return false;
+    const { index, t, from, to, c1, c2 } = best;
+    const lerp = (a,b) => ({ x:a.x+(b.x-a.x)*t, y:a.y+(b.y-a.y)*t });
+    const q0 = lerp(from,c1), q1 = lerp(c1,c2), q2 = lerp(c2,to);
+    const r0 = lerp(q0,q1), r1 = lerp(q1,q2), mid = lerp(r0,r1);
+    const sizeA = Number(from.size ?? object.strokeWidth ?? 2);
+    const sizeB = Number(to.size ?? object.strokeWidth ?? 2);
+    const smoothT = t*t*(3-2*t);
+    const point = {
+      x:mid.x, y:mid.y, in:r0, out:r1,
+      pressure:Number(from.pressure ?? 1) + (Number(to.pressure ?? 1)-Number(from.pressure ?? 1))*t,
+      size:sizeA+(sizeB-sizeA)*smoothT, smooth:true,
+    };
+    if (surfaceAnchor) {
+      point.surfaceAnchor = surfaceAnchor;
+      point.surfaceScreen = screen;
+      point.surfaceInAnchor = surfaceAnchorAtUv(surfaceAnchor, r0);
+      point.surfaceOutAnchor = surfaceAnchorAtUv(surfaceAnchor, r1);
+    }
+    from.out = q0;
+    to.in = q2;
+    const insertAt = index + 1;
+    points.splice(insertAt, 0, point);
+    selectedId = object.id;
+    selectedPointIndex = insertAt;
+    object.variableWidth ||= !object.brush;
+    commit();
+    renderProperties();
+    drawSurfaceOverlay();
+    return true;
+  }
+
   function recordPropertyEdit() {
     const snapshot = copyPaintData(data);
     const current = undoStack[undoIndex];
@@ -1628,7 +1752,12 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     const selected = layer.objects.find((obj) => obj.id === selectedId);
     if (selected) {
       const handle = pointHandle(p, selected);
-      if (handle) { gesture = { kind: 'point', handle, last: p }; return; }
+      if (handle) {
+        selectedPointIndex = handle.index;
+        renderProperties();
+        gesture = { kind: 'point', handle, last: p };
+        return;
+      }
       const b = boundsOf(selected), corner = Math.max(12, width / 140);
       const corners = [{ x:b.x,y:b.y, sx:-1,sy:-1 },{ x:b.x+b.w,y:b.y,sx:1,sy:-1 },{ x:b.x,y:b.y+b.h,sx:-1,sy:1 },{ x:b.x+b.w,y:b.y+b.h,sx:1,sy:1 }];
       const grip = corners.find((c) => Math.hypot(c.x-p.x,c.y-p.y) < corner);
@@ -1637,6 +1766,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     const hit = hitObject(p);
     const obj = hit?.obj;
     selectedId = obj?.id ?? null;
+    selectedPointIndex = null;
     if (obj) gesture = { kind: 'move', last: p, mirrorX: hit.mirrorX, mirrorY: hit.mirrorY };
     renderProperties(); renderLayers();
   }
@@ -1859,6 +1989,13 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     drawSurfaceOverlay();
   }
   if (previewCanvas) {
+    previewCanvas.addEventListener('dblclick', (ev) => {
+      if (!surfacePaintMode || tool === 'pen') return;
+      const hit = surfacePointFromEvent(ev);
+      if (!hit) return;
+      const object = activeLayer(data).objects.find((entry) => entry.id === selectedId && entry.type === 'path');
+      if (object) insertPointOnPath(object, hit, hit.surfaceAnchor, surfaceLocalPoint(ev));
+    });
     previewCanvas.addEventListener('pointerleave', () => { if (surfacePointerId == null) { surfacePointerScreen = null; drawSurfaceOverlay(); } });
     previewCanvas.addEventListener('pointerdown', surfacePointerDown);
     previewCanvas.addEventListener('pointermove', surfacePointerMove);
@@ -1892,7 +2029,14 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     setZoom(zoom * Math.exp(-ev.deltaY * 0.0015), ev.clientX, ev.clientY);
   }, { passive: false });
   canvas.addEventListener('pointerleave', () => { if (!gesture) { cursorPos = null; canvas.style.cursor = tool === 'select' ? 'default' : tool === 'text' ? 'text' : 'crosshair'; draw(); } });
-  canvas.addEventListener('dblclick', (ev) => { ev.preventDefault(); if (tool === 'pen' && draft) finishPath(); });
+  canvas.addEventListener('dblclick', (ev) => {
+    ev.preventDefault();
+    if (tool === 'pen' && draft) { finishPath(); return; }
+    const p = coord(ev);
+    const hit = hitObject(p);
+    const object = selectedId ? activeLayer(data).objects.find((entry) => entry.id === selectedId && entry.type === 'path') : hit?.obj;
+    if (object?.type === 'path') insertPointOnPath(object, p);
+  });
 
   function finishPath() {
     if (!draft || draft.type !== 'path') return;
@@ -1924,9 +2068,17 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       opacity = Number(obj.opacity ?? 1);
       opacityInput.value = String(Math.round(opacity * 100));
       rotateInput.value = String(obj.rotation || 0);
+      const selectedPoint = obj.type === 'path' && Number.isInteger(selectedPointIndex) ? obj.points[selectedPointIndex] : null;
+      pointSizeInput.disabled = !selectedPoint;
+      smoothPointBtn.disabled = !selectedPoint;
+      sharpPointBtn.disabled = !selectedPoint;
+      if (selectedPoint) pointSizeInput.value = String(Math.round(Number(selectedPoint.size ?? obj.strokeWidth ?? 2)));
     } else {
       brushPathCheck.disabled = false;
       brushPathCheck.checked = brushPathsEnabled;
+      pointSizeInput.disabled = true;
+      smoothPointBtn.disabled = true;
+      sharpPointBtn.disabled = true;
     }
   }
 
