@@ -188,8 +188,13 @@ export class SurfacePaintGPU {
     // Texture-space brush diameters are converted to a sensible screen-space preview size.
     // The committed UV renderer still uses the exact native Krita size.
     this.baseSize = Math.max(2, Math.min(72, Number(brush.size || 18) * 0.25));
-    this.pressureSize = brush.pressureSize !== false;
-    this.pressureOpacity = !!brush.pressureOpacity || !!brush.pressureFlow;
+    this.pressureSize = !!brush.pressureSize;
+    this.pressureOpacity = !!brush.pressureOpacity;
+    this.pressureFlow = !!brush.pressureFlow;
+    this.pressureSizeCurve = brush.pressureSizeCurve;
+    this.pressureOpacityCurve = brush.pressureOpacityCurve;
+    this.pressureFlowCurve = brush.pressureFlowCurve;
+    this.brushSpacing = Math.max(0.03, Math.min(2, Number(brush.spacing ?? 0.15)));
     this.nativeSize = Math.max(1, Number(brush.size || 18));
     this.baseOpacity *= Math.max(0, Math.min(1, Number(brush.flow ?? 1)));
     textureWidth = Math.max(1, Number(textureWidth || brush.textureWidth || brush.width || 1024));
@@ -284,6 +289,21 @@ export class SurfacePaintGPU {
     this.tipImage = image;
   }
 
+  evaluateSensorCurve(value, curve) {
+    const input = Math.max(0, Math.min(1, Number(value ?? 1)));
+    if (!Array.isArray(curve) || curve.length < 2) return input;
+    if (input <= curve[0][0]) return Number(curve[0][1]) || 0;
+    if (input >= curve[curve.length - 1][0]) return Number(curve[curve.length - 1][1]) || 0;
+    for (let i = 1; i < curve.length; i++) {
+      const a = curve[i - 1], b = curve[i];
+      if (input <= b[0]) {
+        const t = (input - a[0]) / Math.max(0.000001, b[0] - a[0]);
+        return Number(a[1]) + (Number(b[1]) - Number(a[1])) * t;
+      }
+    }
+    return input;
+  }
+
   add(sample, pressure = 1) {
     if (!this.active || !sample?.world) return;
     const previous = this.lastSample;
@@ -299,11 +319,27 @@ export class SurfacePaintGPU {
       && previous.surfaceAnchor.meshUuid === sample.surfaceAnchor.meshUuid
       && previous.surfaceAnchor.faceIndex === sample.surfaceAnchor.faceIndex
     );
-    // Only interpolate in world space within one triangle; cross-triangle chords
-    // can cut through a curved mesh and be hidden by the surface depth test.
-    const steps = previous && sameSurfaceTriangle && screenDistance > spacing
+    const sameSurfaceMesh = !!(
+      previous?.surfaceAnchor && sample.surfaceAnchor
+      && (previous.surfaceAnchor.meshKey || previous.surfaceAnchor.meshUuid)
+        === (sample.surfaceAnchor.meshKey || sample.surfaceAnchor.meshUuid)
+    );
+    const uvDistance = previous?.uv && sample.uv
+      ? Math.hypot(
+          (sample.uv.x - previous.uv.x) * this.uvRenderTarget.width,
+          (sample.uv.y - previous.uv.y) * this.uvRenderTarget.height,
+        )
+      : 0;
+    const uvSpacing = Math.max(1, this.nativeSize * this.brushSpacing * this.previewScale);
+    // The surface editor splits clear UV-island jumps; avoid interpolating across them here too.
+    const continuousUv = sameSurfaceMesh && uvDistance < Math.max(24, Math.max(this.uvRenderTarget.width, this.uvRenderTarget.height) * 0.15);
+    const uvSteps = previous && continuousUv && uvDistance > uvSpacing
+      ? Math.min(64, Math.ceil(uvDistance / uvSpacing))
+      : 1;
+    const worldSteps = previous && sameSurfaceTriangle && screenDistance > spacing
       ? Math.min(32, Math.ceil(screenDistance / spacing))
       : 1;
+    const steps = this.erase ? worldSteps : Math.max(uvSteps, worldSteps);
     if (this.count + steps > this.capacity) this.flushCapacity();
     const start = this.count;
     for (let step = 1; step <= steps; step++) {
@@ -324,16 +360,16 @@ export class SurfacePaintGPU {
       const normalLength = Math.hypot(nx, ny, nz) || 1;
       nx /= normalLength; ny /= normalLength; nz /= normalLength;
       const i = this.count++;
-      // A very small normal offset prevents z-fighting while preserving depth testing.
-      this.positions[i * 3] = p.x + nx * 0.0015;
-      this.positions[i * 3 + 1] = p.y + ny * 0.0015;
-      this.positions[i * 3 + 2] = p.z + nz * 0.0015;
-      const p0 = Number(previous?.pressure ?? pressure) || 1;
-      const p1 = Number(pressure) || 1;
-      const press = Math.max(0.05, Math.min(1, p0 + (p1 - p0) * t));
-      this.sizes[i] = this.baseSize * (this.pressureSize ? (0.18 + press * 0.82) : 1);
-      this.opacities[i] = this.baseOpacity;
-      const uv = previous && sameSurfaceTriangle && sample.uv && previous.uv
+      // Only eraser uses the world-space point layer; regular paint goes straight to the UV target.
+      if (this.erase) {
+        this.positions[i * 3] = p.x + nx * 0.0015;
+        this.positions[i * 3 + 1] = p.y + ny * 0.0015;
+        this.positions[i * 3 + 2] = p.z + nz * 0.0015;
+        const sizePressure = this.evaluateSensorCurve(pressure, this.pressureSizeCurve);
+        this.sizes[i] = this.baseSize * (this.pressureSize ? (0.18 + sizePressure * 0.82) : 1);
+        this.opacities[i] = this.baseOpacity;
+      }
+      const uv = previous && continuousUv && previous.uv && sample.uv
         ? { x: lerp(previous.uv.x, sample.uv.x), y: lerp(previous.uv.y, sample.uv.y) }
         : sample.uv;
       if (uv) {
@@ -341,8 +377,13 @@ export class SurfacePaintGPU {
         this.uvPositions[i * 3 + 1] = uv.y * 2 - 1;
         this.uvPositions[i * 3 + 2] = 0;
         const textureSize = this.nativeSize * this.previewScale;
-        this.uvSizes[i] = textureSize * (this.pressureSize ? (0.18 + press * 0.82) : 1);
-        this.uvOpacities[i] = this.baseOpacity * (this.pressureOpacity ? press : 1);
+        const sizePressure = this.evaluateSensorCurve(pressure, this.pressureSizeCurve);
+        const opacityPressure = this.evaluateSensorCurve(pressure, this.pressureOpacityCurve);
+        const flowPressure = this.evaluateSensorCurve(pressure, this.pressureFlowCurve);
+        this.uvSizes[i] = textureSize * (this.pressureSize ? (0.18 + sizePressure * 0.82) : 1);
+        this.uvOpacities[i] = this.baseOpacity
+          * (this.pressureOpacity ? opacityPressure : 1)
+          * (this.pressureFlow ? flowPressure : 1);
       } else {
         this.uvPositions[i * 3] = 100;
         this.uvPositions[i * 3 + 1] = 100;
@@ -361,12 +402,15 @@ export class SurfacePaintGPU {
         this.sizeAttribute.addUpdateRange(start, uploaded);
         this.opacityAttribute.addUpdateRange(start, uploaded);
       }
-      this.positionAttribute.needsUpdate = true;
-      this.sizeAttribute.needsUpdate = true;
-      this.opacityAttribute.needsUpdate = true;
-      this.forceFullUpload = false;
-      this.geometry.setDrawRange(0, this.count);
-      if (!this.erase && this.uvRenderTarget) this.scheduleUvFlush(start, uploaded);
+      if (this.erase) {
+        this.positionAttribute.needsUpdate = true;
+        this.sizeAttribute.needsUpdate = true;
+        this.opacityAttribute.needsUpdate = true;
+        this.forceFullUpload = false;
+        this.geometry.setDrawRange(0, this.count);
+      } else if (this.uvRenderTarget) {
+        this.scheduleUvFlush(start, uploaded);
+      }
     }
     this.lastScreen = sample.screen || this.lastScreen;
     this.lastSample = {
@@ -442,6 +486,9 @@ export class SurfacePaintGPU {
     this.uvPoints.visible = false;
     this.geometry.setDrawRange(0, 0);
     this.uvGeometry.setDrawRange(0, 0);
+    this.pendingUvStart = null;
+    this.pendingUvEnd = 0;
+    this.uvFlushScheduled = false;
     this.count = 0;
     this.lastScreen = null;
     this.lastSample = null;
@@ -452,6 +499,8 @@ export class SurfacePaintGPU {
   clear() {
     this.count = 0;
     this.geometry.setDrawRange(0, 0);
+    this.uvGeometry.setDrawRange(0, 0);
+    this.uvPoints.visible = false;
     this.active = false;
     this.points.visible = false;
     this.lastScreen = null;
