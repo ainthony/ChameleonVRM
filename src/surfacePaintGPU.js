@@ -170,7 +170,7 @@ export class SurfacePaintGPU {
     this.forceFullUpload = false;
   }
 
-  begin({ color = '#ffffff', opacity = 1, brush = {}, erase = false } = {}) {
+  begin({ color = '#ffffff', opacity = 1, brush = {}, erase = false, textureWidth = 1024, textureHeight = 1024 } = {}) {
     this.clear();
     this.active = true;
     this.erase = !!erase;
@@ -189,8 +189,8 @@ export class SurfacePaintGPU {
     this.pressureOpacity = !!brush.pressureOpacity || !!brush.pressureFlow;
     this.nativeSize = Math.max(1, Number(brush.size || 18));
     this.baseOpacity *= Math.max(0, Math.min(1, Number(brush.flow ?? 1)));
-    const textureWidth = Math.max(1, Number(brush.textureWidth || brush.width || 1024));
-    const textureHeight = Math.max(1, Number(brush.textureHeight || brush.height || 1024));
+    textureWidth = Math.max(1, Number(textureWidth || brush.textureWidth || brush.width || 1024));
+    textureHeight = Math.max(1, Number(textureHeight || brush.textureHeight || brush.height || 1024));
     this.previewScale = Math.min(1, 2048 / Math.max(textureWidth, textureHeight));
     const targetWidth = Math.max(1, Math.round(textureWidth * this.previewScale));
     const targetHeight = Math.max(1, Math.round(textureHeight * this.previewScale));
