@@ -34,8 +34,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ChameleonVRM-3d-paint-system
-          path: |
-            release/ChameleonVRM-3d-paint-system.zip
-            dist/
+          path: release/ChameleonVRM-3d-paint-system.zip
           if-no-files-found: error
           retention-days: 14
