@@ -187,7 +187,9 @@ export class SurfacePaintGPU {
     this.strokeGeneration += 1;
     this.active = true;
     this.erase = !!erase;
-    this.points.visible = this.erase;
+    // Show a world-space surface dab preview for brush and eraser alike. The
+    // UV render-target path remains responsible for the texture-space preview.
+    this.points.visible = true;
     this.material.uniforms.uColor.value.set(color);
     this.material.uniforms.uErasePreview.value = erase ? 1 : 0;
     this.uvMaterial.uniforms.uColor.value.set(color);
@@ -411,6 +413,29 @@ export class SurfacePaintGPU {
           this.uvSizes[i] = 0;
           this.uvOpacities[i] = 0;
         }
+        // Also place a screen-sized dab at the actual raycast hit. This gives
+        // immediate visible feedback on the model even if a material's live
+        // texture shader is unavailable or still compiling.
+        if (!this.erase && sample.world) {
+          const p = previous?.world
+            ? {
+                x: lerp(previous.world.x, sample.world.x),
+                y: lerp(previous.world.y, sample.world.y),
+                z: lerp(previous.world.z, sample.world.z),
+              }
+            : sample.world;
+          const n = sample.normal || previous?.normal || { x: 0, y: 0, z: 1 };
+          this.positions[i * 3] = p.x + n.x * 0.0015;
+          this.positions[i * 3 + 1] = p.y + n.y * 0.0015;
+          this.positions[i * 3 + 2] = p.z + n.z * 0.0015;
+          const sizePressure = this.evaluateSensorCurve(press, this.pressureSizeCurve);
+          this.sizes[i] = this.baseSize * (this.pressureSize ? (0.18 + sizePressure * 0.82) : 1);
+          const opacityPressure = this.evaluateSensorCurve(press, this.pressureOpacityCurve);
+          const flowPressure = this.evaluateSensorCurve(press, this.pressureFlowCurve);
+          this.opacities[i] = this.baseOpacity
+            * (this.pressureOpacity ? opacityPressure : 1)
+            * (this.pressureFlow ? flowPressure : 1);
+        }
       }
     }
     const uploaded = this.count - start;
@@ -423,19 +448,24 @@ export class SurfacePaintGPU {
         this.sizeAttribute.addUpdateRange(start, uploaded);
         this.opacityAttribute.addUpdateRange(start, uploaded);
       }
-      if (this.erase) {
+      if (this.erase || sample.world) {
+        if (!this.forceFullUpload) {
+          this.positionAttribute.addUpdateRange(start * 3, uploaded * 3);
+          this.sizeAttribute.addUpdateRange(start, uploaded);
+          this.opacityAttribute.addUpdateRange(start, uploaded);
+        }
         this.positionAttribute.needsUpdate = true;
         this.sizeAttribute.needsUpdate = true;
         this.opacityAttribute.needsUpdate = true;
-        this.forceFullUpload = false;
         this.geometry.setDrawRange(0, this.count);
-      } else if (this.uvRenderTarget) {
+      }
+      if (!this.erase && this.uvRenderTarget) {
         this.scheduleUvFlush(start, uploaded);
-        // Pointer events are already coalesced to a display frame by the editor.
-        // Flush here so the target is populated before the next avatar render,
-        // instead of relying solely on a later render-loop callback.
+        // Pointer events are coalesced to one display frame by the editor.
+        // Flush now as well as immediately before the avatar render.
         this.flushPendingUvPaint();
       }
+      this.forceFullUpload = false;
     }
     this.lastScreen = sample.screen || this.lastScreen;
     this.lastSample = {
