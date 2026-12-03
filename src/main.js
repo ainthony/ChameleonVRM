@@ -42,6 +42,7 @@ import { enhanceDuals } from './rangeDual.js';
 import { History } from './history.js';
 import { confirmDialog } from './dialog.js';
 import { SurfacePaintGPU } from './surfacePaintGPU.js';
+import { MeshBVH, SkinnedMeshBVH } from 'three-mesh-bvh';
 
 enhanceSliders(); // a typing box beside every slider
 
@@ -104,6 +105,9 @@ scene.add(avatarRoot);
 // Shared raycasting entry point for Texture Paint's direct 3D surface mode.
 // UV coordinates are returned in the same top-left pixel space as the UV guide.
 const surfaceRaycaster = new THREE.Raycaster();
+surfaceRaycaster.firstHitOnly = true;
+const surfaceStaticBvhCache = new WeakMap();
+const surfaceDynamicBvhCache = new WeakMap();
 const surfacePointer = new THREE.Vector2();
 const surfaceHits = [];
 const surfaceMaterialSetCache = new WeakMap();
@@ -125,6 +129,68 @@ function surfaceMeshKey(object) {
   return key;
 }
 let surfaceMeshCacheDirty = true;
+function installSurfaceBvh(object) {
+  if (object.userData?.surfaceBvhInstalled) return;
+  const geometry = object.geometry;
+  const dynamic = !!object.isSkinnedMesh || !!(object.morphTargetInfluences && geometry.morphAttributes?.position?.length);
+  try {
+    if (dynamic) {
+      // SkinnedMeshBVH uses getVertexPosition() so raycasts follow the current
+      // skeleton and morph targets. It currently assumes one material per mesh.
+      if (Array.isArray(object.material) || !object.skeleton && !object.morphTargetInfluences) return;
+      let state = surfaceDynamicBvhCache.get(object);
+      if (!state) {
+        state = { tree: new SkinnedMeshBVH(object, { maxLeafSize: 12 }), bones: null, morphs: null };
+        surfaceDynamicBvhCache.set(object, state);
+      }
+      object.raycast = (raycaster, intersects) => {
+        object.updateWorldMatrix(true, false);
+        object.skeleton?.update?.();
+        const boneMatrices = object.skeleton?.boneMatrices;
+        let changed = false;
+        if (boneMatrices) {
+          if (!state.bones || state.bones.length !== boneMatrices.length) {
+            state.bones = boneMatrices.slice();
+            changed = true;
+          } else {
+            for (let i = 0; i < boneMatrices.length; i++) {
+              if (Math.abs(boneMatrices[i] - state.bones[i]) > 1e-6) { changed = true; break; }
+            }
+            if (changed) state.bones.set(boneMatrices);
+          }
+        }
+        const morphs = object.morphTargetInfluences;
+        if (morphs) {
+          if (!state.morphs || state.morphs.length !== morphs.length) {
+            state.morphs = morphs.slice();
+            changed = true;
+          } else {
+            for (let i = 0; i < morphs.length; i++) {
+              if (Math.abs(morphs[i] - state.morphs[i]) > 1e-6) { changed = true; break; }
+            }
+            if (changed) state.morphs = morphs.slice();
+          }
+        }
+        if (changed) state.tree.refit();
+        state.tree.raycastObject3D(object, raycaster, intersects);
+      };
+    } else {
+      let tree = surfaceStaticBvhCache.get(geometry);
+      if (!tree) {
+        tree = new MeshBVH(geometry, { maxLeafSize: 12 });
+        surfaceStaticBvhCache.set(geometry, tree);
+      }
+      object.raycast = (raycaster, intersects) => {
+        object.updateWorldMatrix(true, false);
+        tree.raycastObject3D(object, raycaster, intersects);
+      };
+    }
+    object.userData.surfaceBvhInstalled = true;
+  } catch (error) {
+    console.warn('[texture paint] BVH acceleration unavailable for mesh:', object.name, error);
+  }
+}
+
 function rebuildSurfaceMeshCache() {
   visibleSurfaceMeshes = [];
   surfaceMeshByUuid = new Map();
@@ -136,6 +202,7 @@ function rebuildSurfaceMeshCache() {
     visibleSurfaceMeshes.push(object);
     surfaceMeshByUuid.set(object.uuid, object);
     surfaceMeshByKey.set(surfaceMeshKey(object), object);
+    installSurfaceBvh(object);
   });
   surfaceMeshCacheDirty = false;
 }
@@ -152,6 +219,8 @@ function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) 
   const rect = canvas.getBoundingClientRect();
   if (!rect.width || !rect.height || clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
   surfacePointer.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
+  camera.updateWorldMatrix(true, false);
+  avatarRoot.updateWorldMatrix(true, true);
   surfaceRaycaster.setFromCamera(surfacePointer, camera);
 
   // Cache the whole visible avatar mesh list. Traversing the complete VRM tree
@@ -216,6 +285,7 @@ function projectSurfaceAnchor(anchor) {
   const object = surfaceMeshByUuid.get(anchor.meshUuid) || (anchor.meshKey ? surfaceMeshByKey.get(anchor.meshKey) : null);
   if (!object?.geometry?.attributes?.position) return null;
   object.updateWorldMatrix(true, false);
+  camera.updateWorldMatrix(true, false);
   const vertices = anchor.vertices;
   const bary = anchor.barycentric;
   const position = new THREE.Vector3();
@@ -537,6 +607,7 @@ function snapshot() {
   const saved = { ...view };
   Object.assign(view, DEFAULT_VIEW);
   applyView();
+  surfacePaintGPU.flushPendingUvPaint();
   renderer.render(scene, camera);
   const side = Math.min(canvas.width, canvas.height);
   const c = document.createElement('canvas');
@@ -1048,13 +1119,16 @@ initTexturePanel({
   surfaceRaycast: raycastSurfaceUv,
   surfaceProject: projectSurfaceAnchor,
   onSurfacePreviewStart: (options, group) => {
-    surfacePaintGPU.begin(options);
-    textures.setLivePaintTexture(group, options.erase ? null : surfacePaintGPU.uvRenderTarget?.texture ?? null);
+    surfacePaintGPU.begin(options, group?.key ?? null);
+    if (!options.erase) textures.setLivePaintTexture(group, surfacePaintGPU.uvRenderTarget?.texture ?? null);
   },
   onSurfacePreview: (sample, pressure) => surfacePaintGPU.add(sample, pressure),
-  onSurfacePreviewEnd: (group) => {
-    if (group) textures.clearLivePaintTexture(group);
+  onSurfacePreviewEnd: (group, { keepTexture = false } = {}) => {
     surfacePaintGPU.end();
+    if (!keepTexture && group) {
+      textures.clearLivePaintTexture(group);
+      surfacePaintGPU.clearTarget();
+    }
   },
 });
 
