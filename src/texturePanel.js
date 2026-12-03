@@ -25,7 +25,7 @@ function h(tag, props = {}, ...kids) {
  * The left-hand texture panel: one row per texture on the model, each with
  * Hide, Replace and Effect (spray / follow-UV layer + mask) controls.
  */
-export function initTexturePanel({ list, filter, count, showAllBtn, manager, toast, previewCanvas = null, resizePreview = () => {}, getBase = () => 'avatar', texturesPanel = document.querySelector('#panel-textures'), getCameraState = () => false, onToggleCamera = async () => {}, onResetPosition = () => {}, onTPose = () => {}, getAnimationsPaused = () => false, onToggleAnimations = () => {}, onSurfacePaintModeChange = () => {}, surfaceRaycast = null }) {
+export function initTexturePanel({ list, filter, count, showAllBtn, manager, toast, previewCanvas = null, resizePreview = () => {}, getBase = () => 'avatar', texturesPanel = document.querySelector('#panel-textures'), getCameraState = () => false, onToggleCamera = async () => {}, onResetPosition = () => {}, onTPose = () => {}, getAnimationsPaused = () => false, onToggleAnimations = () => {}, onSurfacePaintModeChange = () => {}, surfaceRaycast = null, surfaceProject = null, onSurfacePreviewStart = () => {}, onSurfacePreview = () => {}, onSurfacePreviewEnd = () => {} }) {
   let activeVectorEditor = null;
   let vectorEditorSession = false;
   let restoreTexturePanelHidden = true;
@@ -44,7 +44,7 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
     const editor = openVectorEditor({
       group: g, manager, toast, previewCanvas, resizePreview, texturesPanel,
       getCameraState, onToggleCamera, onResetPosition, onTPose,
-      getAnimationsPaused, onToggleAnimations, onSurfacePaintModeChange, surfaceRaycast,
+      getAnimationsPaused, onToggleAnimations, onSurfacePaintModeChange, surfaceRaycast, surfaceProject, onSurfacePreviewStart, onSurfacePreview, onSurfacePreviewEnd,
       startInMaskMode: !!options.startInMaskMode,
       maskTargetLayer: options.maskTargetLayer ?? null,
       onSwitchTexture: (nextGroup, nextOptions) => launchVectorEditor(nextGroup, nextOptions),
