@@ -117,6 +117,14 @@ let surfaceMeshByUuid = new Map();
 let surfaceMeshByKey = new Map();
 let surfaceMeshKeyCache = new WeakMap();
 const surfaceProjectionFrameCache = new WeakMap();
+let surfaceTransformFrame = -1;
+function updateSurfaceWorldMatrices() {
+  const frame = Math.floor(performance.now() / 16);
+  if (frame === surfaceTransformFrame) return;
+  avatarRoot.updateMatrixWorld(true);
+  camera.updateWorldMatrix(true, false);
+  surfaceTransformFrame = frame;
+}
 function surfaceMeshKey(object) {
   const cached = surfaceMeshKeyCache.get(object);
   if (cached) return cached;
@@ -220,7 +228,7 @@ function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) 
   const rect = canvas.getBoundingClientRect();
   if (!rect.width || !rect.height || clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
   surfacePointer.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
-  camera.updateWorldMatrix(true, false);
+  updateSurfaceWorldMatrices();
   for (const mesh of visibleSurfaceMeshes) {
     if (!mesh.userData?.surfaceBvhInstalled) mesh.updateWorldMatrix(true, false);
   }
@@ -287,8 +295,8 @@ function projectSurfaceAnchor(anchor) {
   if (surfaceMeshCacheDirty) rebuildSurfaceMeshCache();
   const object = surfaceMeshByUuid.get(anchor.meshUuid) || (anchor.meshKey ? surfaceMeshByKey.get(anchor.meshKey) : null);
   if (!object?.geometry?.attributes?.position) return null;
+  updateSurfaceWorldMatrices();
   object.updateWorldMatrix(true, false);
-  camera.updateWorldMatrix(true, false);
   if (object.skeleton) {
     const poseFrame = Math.floor(performance.now() / 8);
     if (surfaceProjectionFrameCache.get(object) !== poseFrame) {
