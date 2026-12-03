@@ -218,10 +218,10 @@ function rebuildSurfaceMeshCache() {
   });
   surfaceMeshCacheDirty = false;
 }
-function mappedTextureUv(texture, uv) {
+function mappedTextureUv(texture, uv, updateMatrix = false) {
   const result = uv.clone();
   if (texture) {
-    if (texture.matrixAutoUpdate) texture.updateMatrix();
+    if (updateMatrix && texture.matrixAutoUpdate) texture.updateMatrix();
     texture.transformUv(result);
   }
   return result;
@@ -242,6 +242,7 @@ function buildSurfaceUvTriangleIndex(group) {
       const material = meshMaterials[materialIndex] ?? meshMaterials[0];
       if (!material || !materials.includes(material)) return;
       const texture = material.map ?? group.map ?? null;
+      if (texture?.matrixAutoUpdate) texture.updateMatrix();
       const channel = Math.max(0, Number(texture?.channel) || 0);
       const uvAttribute = geometry.attributes[channel === 0 ? 'uv' : `uv${channel}`];
       if (!uvAttribute) return;
@@ -355,6 +356,7 @@ function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) 
     if (!materialSet.has(material) || !hit.uv) return null;
     const object = hit.object;
     const texture = material.map ?? group.map ?? null;
+    if (texture?.matrixAutoUpdate) texture.updateMatrix();
     const channel = Math.max(0, Number(texture?.channel) || 0);
     const uvAttribute = object.geometry?.attributes?.[channel === 0 ? 'uv' : `uv${channel}`];
     const hitUv = channel === 0 ? hit.uv : (hit.uv1 ?? hit.uv);
