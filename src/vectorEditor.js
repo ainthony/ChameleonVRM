@@ -2010,7 +2010,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   }
   if (previewCanvas) {
     previewCanvas.addEventListener('dblclick', (ev) => {
-      if (!surfacePaintMode || tool === 'pen') return;
+      if (!surfacePaintMode || tool !== 'select') return;
       const hit = surfacePointFromEvent(ev);
       if (!hit) return;
       const object = activeLayer(data).objects.find((entry) => entry.id === selectedId && entry.type === 'path');
@@ -2052,6 +2052,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   canvas.addEventListener('dblclick', (ev) => {
     ev.preventDefault();
     if (tool === 'pen' && draft) { finishPath(); return; }
+    if (tool !== 'select') return;
     const p = coord(ev);
     const hit = hitObject(p);
     const object = selectedId ? activeLayer(data).objects.find((entry) => entry.id === selectedId && entry.type === 'path') : hit?.obj;
