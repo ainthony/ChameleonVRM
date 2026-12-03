@@ -109,6 +109,7 @@ const surfaceRaycaster = new THREE.Raycaster();
 surfaceRaycaster.firstHitOnly = true;
 const surfaceStaticBvhCache = new WeakMap();
 const surfaceDynamicBvhCache = new WeakMap();
+const surfaceSkeletonUpdateFrame = new WeakMap();
 const surfacePointer = new THREE.Vector2();
 const surfaceHits = [];
 const surfaceMaterialSetCache = new WeakMap();
@@ -157,8 +158,13 @@ function installSurfaceBvh(object) {
       }
       object.raycast = (raycaster, intersects) => {
         object.updateWorldMatrix(true, false);
-        object.skeleton?.update?.();
-        const boneMatrices = object.skeleton?.boneMatrices;
+        const skeleton = object.skeleton;
+        const poseFrame = Math.floor(performance.now() / 16);
+        if (skeleton && surfaceSkeletonUpdateFrame.get(skeleton) !== poseFrame) {
+          skeleton.update();
+          surfaceSkeletonUpdateFrame.set(skeleton, poseFrame);
+        }
+        const boneMatrices = skeleton?.boneMatrices;
         let changed = false;
         if (boneMatrices) {
           if (!state.bones || state.bones.length !== boneMatrices.length) {
