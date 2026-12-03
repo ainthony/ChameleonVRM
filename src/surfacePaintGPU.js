@@ -85,6 +85,7 @@ export class SurfacePaintGPU {
     this.active = false;
     this.lastScreen = null;
     this.tipImage = null;
+    this.lastSample = null;
   }
 
   begin({ color = '#ffffff', opacity = 1, brush = {}, erase = false } = {}) {
@@ -96,7 +97,9 @@ export class SurfacePaintGPU {
     this.material.uniforms.uHardness.value = Math.max(0, Math.min(1, Number(brush.hardness ?? 0.72)));
     this.material.uniforms.uPixelRatio.value = Math.min(2, this.renderer.getPixelRatio());
     this.baseOpacity = Math.max(0, Math.min(1, Number(opacity)));
-    this.baseSize = Math.max(1, Number(brush.size || 18));
+    // Texture-space brush diameters are converted to a sensible screen-space preview size.
+    // The committed UV renderer still uses the exact native Krita size.
+    this.baseSize = Math.max(2, Math.min(72, Number(brush.size || 18) * 0.25));
     this.pressureSize = brush.pressureSize !== false;
     this.loadTip(brush.tipDataUrl || null);
   }
@@ -126,25 +129,68 @@ export class SurfacePaintGPU {
 
   add(sample, pressure = 1) {
     if (!this.active || !sample?.world) return;
-    const p = sample.world;
-    const normal = sample.normal || { x: 0, y: 0, z: 1 };
-    if (this.count >= this.capacity) this.flushCapacity();
-    const i = this.count++;
-    // A very small normal offset prevents z-fighting while preserving depth test.
-    this.positions[i * 3] = p.x + normal.x * 0.0015;
-    this.positions[i * 3 + 1] = p.y + normal.y * 0.0015;
-    this.positions[i * 3 + 2] = p.z + normal.z * 0.0015;
-    const press = Math.max(0.05, Math.min(1, Number(pressure) || 1));
-    this.sizes[i] = this.baseSize * (this.pressureSize ? (0.18 + press * 0.82) : 1);
-    this.opacities[i] = this.baseOpacity;
+    const previous = this.lastSample;
+    const screenDistance = previous && sample.screen
+      ? Math.hypot(
+          (sample.screen.x - previous.screen.x) * this.renderer.domElement.clientWidth,
+          (sample.screen.y - previous.screen.y) * this.renderer.domElement.clientHeight,
+        )
+      : 0;
+    const spacing = Math.max(1.5, Math.min(8, this.baseSize * 0.12));
+    const steps = previous && screenDistance > spacing
+      ? Math.min(32, Math.ceil(screenDistance / spacing))
+      : 1;
+    const start = this.count;
+    for (let step = 1; step <= steps; step++) {
+      const t = step / steps;
+      const lerp = (a, b) => a + (b - a) * t;
+      const p = previous
+        ? {
+            x: lerp(previous.world.x, sample.world.x),
+            y: lerp(previous.world.y, sample.world.y),
+            z: lerp(previous.world.z, sample.world.z),
+          }
+        : sample.world;
+      const oldNormal = previous?.normal || sample.normal || { x: 0, y: 0, z: 1 };
+      const newNormal = sample.normal || oldNormal;
+      let nx = lerp(oldNormal.x, newNormal.x);
+      let ny = lerp(oldNormal.y, newNormal.y);
+      let nz = lerp(oldNormal.z, newNormal.z);
+      const normalLength = Math.hypot(nx, ny, nz) || 1;
+      nx /= normalLength; ny /= normalLength; nz /= normalLength;
+      if (this.count >= this.capacity) this.flushCapacity();
+      const i = this.count++;
+      // A very small normal offset prevents z-fighting while preserving depth testing.
+      this.positions[i * 3] = p.x + nx * 0.0015;
+      this.positions[i * 3 + 1] = p.y + ny * 0.0015;
+      this.positions[i * 3 + 2] = p.z + nz * 0.0015;
+      const p0 = Number(previous?.pressure ?? pressure) || 1;
+      const p1 = Number(pressure) || 1;
+      const press = Math.max(0.05, Math.min(1, p0 + (p1 - p0) * t));
+      this.sizes[i] = this.baseSize * (this.pressureSize ? (0.18 + press * 0.82) : 1);
+      this.opacities[i] = this.baseOpacity;
+    }
+    const uploaded = this.count - start;
+    if (uploaded > 0) {
+      this.positionAttribute.clearUpdateRanges();
+      this.sizeAttribute.clearUpdateRanges();
+      this.opacityAttribute.clearUpdateRanges();
+      this.positionAttribute.addUpdateRange(start * 3, uploaded * 3);
+      this.sizeAttribute.addUpdateRange(start, uploaded);
+      this.opacityAttribute.addUpdateRange(start, uploaded);
+      this.positionAttribute.needsUpdate = true;
+      this.sizeAttribute.needsUpdate = true;
+      this.opacityAttribute.needsUpdate = true;
+      this.geometry.setDrawRange(0, this.count);
+    }
     this.lastScreen = sample.screen || this.lastScreen;
-    this.positionAttribute.needsUpdate = true;
-    this.sizeAttribute.needsUpdate = true;
-    this.opacityAttribute.needsUpdate = true;
-    this.geometry.setDrawRange(0, this.count);
-    this.geometry.computeBoundingSphere = () => {}; // screen-space points are not usefully bounded by the mesh bounds
+    this.lastSample = {
+      world: { ...sample.world },
+      normal: { ...(sample.normal || { x: 0, y: 0, z: 1 }) },
+      screen: sample.screen ? { ...sample.screen } : null,
+      pressure,
+    };
   }
-
   flushCapacity() {
     // Retain the newest half if an exceptionally long stroke exceeds the dynamic buffer.
     const keep = Math.floor(this.capacity / 2);
@@ -161,6 +207,7 @@ export class SurfacePaintGPU {
     this.geometry.setDrawRange(0, 0);
     this.count = 0;
     this.lastScreen = null;
+    this.lastSample = null;
     this.material.uniforms.uUseTip.value = 0;
   }
 
