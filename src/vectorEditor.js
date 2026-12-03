@@ -1281,6 +1281,8 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     }
     from.out = q0;
     to.in = q2;
+    if (from.surfaceAnchor) from.surfaceOutAnchor = surfaceAnchorAtUv(from.surfaceAnchor, q0);
+    if (to.surfaceAnchor) to.surfaceInAnchor = surfaceAnchorAtUv(to.surfaceAnchor, q2);
     const insertAt = index + 1;
     points.splice(insertAt, 0, point);
     selectedId = object.id;
