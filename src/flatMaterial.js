@@ -192,9 +192,9 @@ vec3 recolor( vec3 c ) {
          if ( uLivePaintOn > 0.5 ) {
            vec4 liveS = texture2D( uLivePaint, vMapUv );
            if ( uLivePaintErase > 0.5 ) {
-             if ( uPaintOn > 0.5 ) { vec4 paintS = texture2D( uPaint, vMapUv ); paintS.a *= ( 1.0 - liveS.a ); outAlpha = paintS.a + outAlpha * ( 1.0 - paintS.a ); }
+             if ( uPaintOn > 0.5 ) { vec4 paintS = texture2D( uPaint, vMapUv ); paintS.a *= ( 1.0 - liveS.a ); col = mix( col, baseS.rgb, liveS.a ); outAlpha = paintS.a + baseS.a * ( 1.0 - paintS.a ); }
            } else {
-             col = mix( col, liveS.rgb, liveS.a );
+             col = col * ( 1.0 - liveS.a ) + liveS.rgb;
              outAlpha = liveS.a + outAlpha * ( 1.0 - liveS.a );
            }
          }
