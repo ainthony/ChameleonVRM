@@ -1966,6 +1966,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
           if (tool === 'pen' && draft?.type === 'path') finishPath();
           else pointerUp();
           surfaceNeedsNewSegment = true;
+          onSurfacePreviewEnd(g);
         } else pointerUp();
       }
       lastSurfaceSample = null;
