@@ -1721,7 +1721,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
         onSurfacePreviewStart({
           color: stroke.color,
           opacity: stroke.opacity,
-          brush: { ...strokeBrush, tipDataUrl: resource?.tipDataUrl || strokeBrush.tipDataUrl || resource?.tipFrames?.[0], size: brushWidth },
+          brush: { ...strokeBrush, tipDataUrl: resource?.tipDataUrl || strokeBrush.tipDataUrl || resource?.tipFrames?.[0], size: brushWidth, preserveColor: !maskMode && !!strokeBrush.preserveColor, colorAsMask: maskMode || !!strokeBrush.colorAsMask },
           erase: stroke.erase,
         });
         const surfaceHit = surfaceEventCoords.get(ev) ?? surfacePointFromEvent(ev);
