@@ -105,6 +105,8 @@ scene.add(avatarRoot);
 // UV coordinates are returned in the same top-left pixel space as the UV guide.
 const surfaceRaycaster = new THREE.Raycaster();
 const surfacePointer = new THREE.Vector2();
+const surfaceHits = [];
+const surfaceMaterialSetCache = new WeakMap();
 let surfacePaintModeActive = false;
 let visibleSurfaceMeshes = [];
 let surfaceMeshByUuid = new Map();
@@ -121,7 +123,14 @@ function rebuildSurfaceMeshCache() {
   surfaceMeshCacheDirty = false;
 }
 function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) {
-  const materialSet = group?.materials instanceof Set ? group.materials : new Set(group?.materials ?? []);
+  let materialSet = group?.materials instanceof Set ? group.materials : null;
+  if (!materialSet && group && typeof group === 'object') {
+    materialSet = surfaceMaterialSetCache.get(group);
+    if (!materialSet) {
+      materialSet = new Set(group.materials ?? []);
+      surfaceMaterialSetCache.set(group, materialSet);
+    }
+  }
   if (!vrm || !materialSet.size || !avatarRoot) return null;
   const rect = canvas.getBoundingClientRect();
   if (!rect.width || !rect.height || clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
@@ -132,8 +141,9 @@ function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) 
   // on every pointer sample was a major source of drawing latency. Refresh the
   // cache when surface mode starts or the avatar is replaced.
   if (surfaceMeshCacheDirty) rebuildSurfaceMeshCache();
-  const hits = surfaceRaycaster.intersectObjects(visibleSurfaceMeshes, false);
-  for (const hit of hits) {
+  surfaceHits.length = 0;
+  surfaceRaycaster.intersectObjects(visibleSurfaceMeshes, false, surfaceHits);
+  for (const hit of surfaceHits) {
     const materialList = Array.isArray(hit.object.material) ? hit.object.material : [hit.object.material];
     const materialIndex = Number(hit.face?.materialIndex ?? 0);
     const material = materialList[materialIndex] ?? materialList[0];
