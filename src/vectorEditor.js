@@ -222,7 +222,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     if (surfacePreviewTimer != null) { clearTimeout(surfacePreviewTimer); surfacePreviewTimer = null; }
     if (surfaceCanvasDrawTimer != null) { clearTimeout(surfaceCanvasDrawTimer); surfaceCanvasDrawTimer = null; }
     if (surfacePaintMode) { surfacePaintMode = false; onSurfacePaintModeChange(false); if (previewCanvas) previewCanvas.style.cursor = ''; }
-    onSurfacePreviewEnd();
+    onSurfacePreviewEnd(g);
     surfaceOverlayObserver?.disconnect(); surfaceOverlayObserver = null;
     surfaceOverlayCanvas?._removeResizeListener?.();
     surfaceOverlayCanvas?.remove(); surfaceOverlayCanvas = null;
@@ -1723,7 +1723,9 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
           opacity: stroke.opacity,
           brush: { ...strokeBrush, tipDataUrl: resource?.tipDataUrl || strokeBrush.tipDataUrl || resource?.tipFrames?.[0], size: brushWidth, preserveColor: !maskMode && !!strokeBrush.preserveColor, colorAsMask: maskMode || !!strokeBrush.colorAsMask },
           erase: stroke.erase,
-        });
+          textureWidth: width,
+          textureHeight: height,
+        }, g);
         const surfaceHit = surfaceEventCoords.get(ev) ?? surfacePointFromEvent(ev);
         if (surfaceHit) onSurfacePreview(surfaceHit, sample.pressure);
       } else if (maskMode) refreshMaskOutput(false);
