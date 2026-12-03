@@ -229,6 +229,7 @@ function mappedTextureUv(texture, uv, updateMatrix = false) {
 
 function buildSurfaceUvTriangleIndex(group) {
   const materials = group?.materials instanceof Set ? [...group.materials] : [...(group?.materials ?? [])];
+  const updatedTextureMatrices = new WeakSet();
   const gridSize = 32;
   const grid = Array.from({ length: gridSize * gridSize }, () => []);
   const triangles = [];
@@ -242,7 +243,10 @@ function buildSurfaceUvTriangleIndex(group) {
       const material = meshMaterials[materialIndex] ?? meshMaterials[0];
       if (!material || !materials.includes(material)) return;
       const texture = material.map ?? group.map ?? null;
-      if (texture?.matrixAutoUpdate) texture.updateMatrix();
+      if (texture?.matrixAutoUpdate && !updatedTextureMatrices.has(texture)) {
+        texture.updateMatrix();
+        updatedTextureMatrices.add(texture);
+      }
       const channel = Math.max(0, Number(texture?.channel) || 0);
       const uvAttribute = geometry.attributes[channel === 0 ? 'uv' : `uv${channel}`];
       if (!uvAttribute) return;
