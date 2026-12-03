@@ -61,6 +61,9 @@ export class SurfacePaintGPU {
         uniform float uHardness;
         uniform float uErasePreview;
         varying float vOpacity;
+        #include <common>
+        #include <tonemapping_pars_fragment>
+        #include <colorspace_pars_fragment>
         void main() {
           vec2 uv = gl_PointCoord;
           vec2 q = uv * 2.0 - 1.0;
@@ -134,6 +137,9 @@ export class SurfacePaintGPU {
         'uniform float uTipColor;',
         'uniform float uHardness;',
         'varying float vOpacity;',
+        '#include <common>',
+        '#include <tonemapping_pars_fragment>',
+        '#include <colorspace_pars_fragment>',
         'void main() {',
         '  vec2 uv = gl_PointCoord;',
         '  vec2 q = uv * 2.0 - 1.0;',
