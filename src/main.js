@@ -276,8 +276,9 @@ function buildSurfaceUvTriangleIndex(group) {
     if (Array.isArray(object.material) && geometry.groups?.length) {
       for (const groupRange of geometry.groups) {
         const first = Math.max(0, Math.floor(groupRange.start / 3));
+        const elementCount = index?.count ?? position.count;
         const last = Math.min(
-          Math.ceil(position.count / 3),
+          Math.ceil(elementCount / 3),
           Math.ceil((groupRange.start + groupRange.count) / 3)
         );
         for (let face = first; face < last; face++) uvTriangle(face, groupRange.materialIndex ?? 0);
