@@ -39,6 +39,7 @@ export class SurfacePaintGPU {
         uErasePreview: { value: 0 },
       },
       vertexShader: `
+        uniform float uPixelRatio;
         attribute float aSize;
         attribute float aOpacity;
         varying float vOpacity;
@@ -48,7 +49,7 @@ export class SurfacePaintGPU {
           gl_PointSize = clamp(aSize * uPixelRatio, 1.0, 256.0);
           vOpacity = aOpacity;
         }
-      `.replace('attribute float aSize;', 'uniform float uPixelRatio;\\nattribute float aSize;'),
+      `,
       fragmentShader: `
         uniform vec3 uColor;
         uniform sampler2D uTip;
@@ -86,6 +87,7 @@ export class SurfacePaintGPU {
     this.lastScreen = null;
     this.tipImage = null;
     this.lastSample = null;
+    this.forceFullUpload = false;
   }
 
   begin({ color = '#ffffff', opacity = 1, brush = {}, erase = false } = {}) {
@@ -140,6 +142,7 @@ export class SurfacePaintGPU {
     const steps = previous && screenDistance > spacing
       ? Math.min(32, Math.ceil(screenDistance / spacing))
       : 1;
+    if (this.count + steps > this.capacity) this.flushCapacity();
     const start = this.count;
     for (let step = 1; step <= steps; step++) {
       const t = step / steps;
@@ -158,7 +161,6 @@ export class SurfacePaintGPU {
       let nz = lerp(oldNormal.z, newNormal.z);
       const normalLength = Math.hypot(nx, ny, nz) || 1;
       nx /= normalLength; ny /= normalLength; nz /= normalLength;
-      if (this.count >= this.capacity) this.flushCapacity();
       const i = this.count++;
       // A very small normal offset prevents z-fighting while preserving depth testing.
       this.positions[i * 3] = p.x + nx * 0.0015;
@@ -175,12 +177,15 @@ export class SurfacePaintGPU {
       this.positionAttribute.clearUpdateRanges();
       this.sizeAttribute.clearUpdateRanges();
       this.opacityAttribute.clearUpdateRanges();
-      this.positionAttribute.addUpdateRange(start * 3, uploaded * 3);
-      this.sizeAttribute.addUpdateRange(start, uploaded);
-      this.opacityAttribute.addUpdateRange(start, uploaded);
+      if (!this.forceFullUpload) {
+        this.positionAttribute.addUpdateRange(start * 3, uploaded * 3);
+        this.sizeAttribute.addUpdateRange(start, uploaded);
+        this.opacityAttribute.addUpdateRange(start, uploaded);
+      }
       this.positionAttribute.needsUpdate = true;
       this.sizeAttribute.needsUpdate = true;
       this.opacityAttribute.needsUpdate = true;
+      this.forceFullUpload = false;
       this.geometry.setDrawRange(0, this.count);
     }
     this.lastScreen = sample.screen || this.lastScreen;
@@ -199,6 +204,8 @@ export class SurfacePaintGPU {
     this.sizes.copyWithin(0, offset, this.count);
     this.opacities.copyWithin(0, offset, this.count);
     this.count = keep;
+    // The retained half moved to index zero, so the next render must refresh all three buffers.
+    this.forceFullUpload = true;
   }
 
   end() {
