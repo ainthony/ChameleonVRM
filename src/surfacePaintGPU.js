@@ -449,11 +449,6 @@ export class SurfacePaintGPU {
         this.opacityAttribute.addUpdateRange(start, uploaded);
       }
       if (this.erase || sample.world) {
-        if (!this.forceFullUpload) {
-          this.positionAttribute.addUpdateRange(start * 3, uploaded * 3);
-          this.sizeAttribute.addUpdateRange(start, uploaded);
-          this.opacityAttribute.addUpdateRange(start, uploaded);
-        }
         this.positionAttribute.needsUpdate = true;
         this.sizeAttribute.needsUpdate = true;
         this.opacityAttribute.needsUpdate = true;
