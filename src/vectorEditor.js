@@ -2020,7 +2020,9 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   // The renderer-side raycaster supplies UV pixel coordinates for each pointer sample.
   function surfacePointFromEvent(ev) {
     if (!surfaceRaycast || !previewCanvas) return null;
-    try { return surfaceRaycast(ev.clientX, ev.clientY, g, width, height); }
+    const includeAnchor = tool === 'pen' || tool === 'select';
+    const includeWorld = tool === 'eraser';
+    try { return surfaceRaycast(ev.clientX, ev.clientY, g, width, height, { includeAnchor, includeWorld }); }
     catch (err) { console.warn('[texture paint] surface raycast failed:', err); return null; }
   }
   function surfaceAnchorFromEvent(ev) {
