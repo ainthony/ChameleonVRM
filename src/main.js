@@ -327,7 +327,7 @@ function surfaceAnchorFromUv(group, pixelX, pixelY, textureWidth, textureHeight)
   return null;
 }
 
-function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) {
+function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight, { includeAnchor = false, includeWorld = false } = {}) {
   let materialSet = group?.materials instanceof Set ? group.materials : null;
   if (!materialSet && group && typeof group === 'object') {
     materialSet = surfaceMaterialSetCache.get(group);
@@ -367,43 +367,50 @@ function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) 
     const hitUv = channel === 0 ? hit.uv : (hit.uv1 ?? hit.uv);
     if (!uvAttribute || !hitUv) return null;
     const paintUv = mappedTextureUv(texture, hitUv);
-    object.updateWorldMatrix(true, false);
-    const a = object.getVertexPosition ? object.getVertexPosition(hit.face.a, new THREE.Vector3()) : new THREE.Vector3().fromBufferAttribute(object.geometry.attributes.position, hit.face.a);
-    const b = object.getVertexPosition ? object.getVertexPosition(hit.face.b, new THREE.Vector3()) : new THREE.Vector3().fromBufferAttribute(object.geometry.attributes.position, hit.face.b);
-    const c = object.getVertexPosition ? object.getVertexPosition(hit.face.c, new THREE.Vector3()) : new THREE.Vector3().fromBufferAttribute(object.geometry.attributes.position, hit.face.c);
-    a.applyMatrix4(object.matrixWorld); b.applyMatrix4(object.matrixWorld); c.applyMatrix4(object.matrixWorld);
-    const v0 = b.clone().sub(a), v1 = c.clone().sub(a), v2 = hit.point.clone().sub(a);
-    const d00 = v0.dot(v0), d01 = v0.dot(v1), d11 = v1.dot(v1), d20 = v2.dot(v0), d21 = v2.dot(v1);
-    const denominator = d00 * d11 - d01 * d01;
-    const v = Math.abs(denominator) > 1e-12 ? (d11 * d20 - d01 * d21) / denominator : 0;
-    const w = Math.abs(denominator) > 1e-12 ? (d00 * d21 - d01 * d20) / denominator : 0;
-    const barycentric = [1 - v - w, v, w];
-    const normal = hit.face.normal.clone().applyMatrix3(new THREE.Matrix3().getNormalMatrix(object.matrixWorld)).normalize();
     const rectX = (clientX - rect.left) / rect.width;
     const rectY = (clientY - rect.top) / rect.height;
-    return {
+    const result = {
       x: Math.max(0, Math.min(textureWidth - 1, paintUv.x * textureWidth)),
       y: Math.max(0, Math.min(textureHeight - 1, paintUv.y * textureHeight)),
       uv: { x: paintUv.x, y: paintUv.y },
       meshUuid: object.uuid,
       faceIndex: hit.faceIndex,
-      world: { x: hit.point.x, y: hit.point.y, z: hit.point.z },
-      normal: { x: normal.x, y: normal.y, z: normal.z },
       screen: { x: rectX, y: rectY },
-      surfaceAnchor: {
+      // The lightweight reference is sufficient for brush interpolation and
+      // eraser continuity; full barycentric anchors are only needed by vectors.
+      surfaceAnchor: { meshUuid: object.uuid, faceIndex: hit.faceIndex },
+    };
+    if (includeWorld || includeAnchor) object.updateWorldMatrix(true, false);
+    if (includeWorld) {
+      const normal = hit.face.normal.clone().applyMatrix3(new THREE.Matrix3().getNormalMatrix(object.matrixWorld)).normalize();
+      result.world = { x: hit.point.x, y: hit.point.y, z: hit.point.z };
+      result.normal = { x: normal.x, y: normal.y, z: normal.z };
+    }
+    if (includeAnchor) {
+      const a = object.getVertexPosition ? object.getVertexPosition(hit.face.a, new THREE.Vector3()) : new THREE.Vector3().fromBufferAttribute(object.geometry.attributes.position, hit.face.a);
+      const b = object.getVertexPosition ? object.getVertexPosition(hit.face.b, new THREE.Vector3()) : new THREE.Vector3().fromBufferAttribute(object.geometry.attributes.position, hit.face.b);
+      const c = object.getVertexPosition ? object.getVertexPosition(hit.face.c, new THREE.Vector3()) : new THREE.Vector3().fromBufferAttribute(object.geometry.attributes.position, hit.face.c);
+      a.applyMatrix4(object.matrixWorld); b.applyMatrix4(object.matrixWorld); c.applyMatrix4(object.matrixWorld);
+      const v0 = b.clone().sub(a), v1 = c.clone().sub(a), v2 = hit.point.clone().sub(a);
+      const d00 = v0.dot(v0), d01 = v0.dot(v1), d11 = v1.dot(v1), d20 = v2.dot(v0), d21 = v2.dot(v1);
+      const denominator = d00 * d11 - d01 * d01;
+      const v = Math.abs(denominator) > 1e-12 ? (d11 * d20 - d01 * d21) / denominator : 0;
+      const w = Math.abs(denominator) > 1e-12 ? (d00 * d21 - d01 * d20) / denominator : 0;
+      result.surfaceAnchor = {
         meshUuid: object.uuid,
         meshKey: surfaceMeshKey(object),
         faceIndex: hit.faceIndex,
         vertices: [hit.face.a, hit.face.b, hit.face.c],
-        barycentric,
+        barycentric: [1 - v - w, v, w],
         uv: { x: paintUv.x, y: paintUv.y },
         uvVertices: [
           mappedTextureUv(texture, new THREE.Vector2(uvAttribute.getX(hit.face.a), uvAttribute.getY(hit.face.a))).toArray(),
           mappedTextureUv(texture, new THREE.Vector2(uvAttribute.getX(hit.face.b), uvAttribute.getY(hit.face.b))).toArray(),
           mappedTextureUv(texture, new THREE.Vector2(uvAttribute.getX(hit.face.c), uvAttribute.getY(hit.face.c))).toArray(),
         ],
-      },
-    };
+      };
+    }
+    return result;
   }
   return null;
 }
