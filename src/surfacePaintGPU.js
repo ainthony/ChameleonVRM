@@ -179,9 +179,10 @@ export class SurfacePaintGPU {
     this.pendingUvEnd = 0;
     this.uvFlushScheduled = false;
     this.strokeGeneration = 0;
+    this.targetOwner = null;
   }
 
-  begin({ color = '#ffffff', opacity = 1, brush = {}, erase = false, textureWidth = 1024, textureHeight = 1024 } = {}) {
+  begin({ color = '#ffffff', opacity = 1, brush = {}, erase = false, textureWidth = 1024, textureHeight = 1024 } = {}, ownerKey = null) {
     this.clear();
     this.strokeGeneration += 1;
     this.active = true;
@@ -213,8 +214,12 @@ export class SurfacePaintGPU {
     const targetHeight = Math.max(1, Math.round(textureHeight * this.previewScale));
     this.targetWidth = targetWidth;
     this.targetHeight = targetHeight;
+    const ownerChanged = ownerKey != null && ownerKey !== this.targetOwner;
+    if (ownerKey != null) this.targetOwner = ownerKey;
     if (!erase) {
+      let targetNeedsClear = ownerChanged;
       if (!this.uvRenderTarget) {
+        targetNeedsClear = true;
         this.uvRenderTarget = new THREE.WebGLRenderTarget(targetWidth, targetHeight, {
           format: THREE.RGBAFormat,
           type: THREE.UnsignedByteType,
@@ -228,17 +233,11 @@ export class SurfacePaintGPU {
         this.uvRenderTarget.texture.flipY = false;
       } else if (this.uvRenderTarget.width !== targetWidth || this.uvRenderTarget.height !== targetHeight) {
         this.uvRenderTarget.setSize(targetWidth, targetHeight);
+        targetNeedsClear = true;
       }
-      const previousTarget = this.renderer.getRenderTarget();
-      const previousAutoClear = this.renderer.autoClear;
-      const previousClearColor = this.renderer.getClearColor(new THREE.Color()).clone();
-      const previousClearAlpha = this.renderer.getClearAlpha();
-      this.renderer.setRenderTarget(this.uvRenderTarget);
-      this.renderer.setClearColor(0x000000, 0);
-      this.renderer.clear(true, true, false);
-      this.renderer.setClearColor(previousClearColor, previousClearAlpha);
-      this.renderer.setRenderTarget(previousTarget);
-      this.renderer.autoClear = previousAutoClear;
+      // Keep the paint target between strokes for this texture group. Clearing it
+      // on every pointer-down forced the model to fall back to a slow CPU rebuild.
+      if (targetNeedsClear) this.clearRenderTarget();
       this.uvPoints.visible = true;
     }
     this.pendingUvStart = null;
@@ -448,16 +447,12 @@ export class SurfacePaintGPU {
     if (!count || !this.uvRenderTarget) return;
     if (this.pendingUvStart == null) this.pendingUvStart = start;
     this.pendingUvEnd = Math.max(this.pendingUvEnd, start + count);
-    if (this.uvFlushScheduled) return;
+    // The main Three.js animation loop flushes this before rendering the model,
+    // so the new paint is sampled by the material in the same displayed frame.
     this.uvFlushScheduled = true;
-    const generation = this.strokeGeneration;
-    requestAnimationFrame(() => {
-      if (generation !== this.strokeGeneration) return;
-      this.uvFlushScheduled = false;
-      this.flushPendingUvPaint();
-    });
   }
   flushPendingUvPaint() {
+    this.uvFlushScheduled = false;
     if (this.pendingUvStart == null || this.pendingUvEnd <= this.pendingUvStart) return;
     const start = this.pendingUvStart;
     const count = this.pendingUvEnd - start;
@@ -508,6 +503,9 @@ export class SurfacePaintGPU {
   }
 
   end() {
+    // Do not lose the final pointer samples when pointer-up arrives before the
+    // animation loop's next paint flush.
+    this.flushPendingUvPaint();
     this.strokeGeneration += 1;
     this.active = false;
     this.points.visible = false;
@@ -522,6 +520,30 @@ export class SurfacePaintGPU {
     this.lastSample = null;
     this.material.uniforms.uUseTip.value = 0;
     this.uvMaterial.uniforms.uUseTip.value = 0;
+  }
+
+  clearRenderTarget() {
+    if (!this.uvRenderTarget) return;
+    const previousTarget = this.renderer.getRenderTarget();
+    const previousAutoClear = this.renderer.autoClear;
+    const previousClearColor = this.renderer.getClearColor(new THREE.Color()).clone();
+    const previousClearAlpha = this.renderer.getClearAlpha();
+    try {
+      this.renderer.setRenderTarget(this.uvRenderTarget);
+      this.renderer.setClearColor(0x000000, 0);
+      this.renderer.clear(true, true, false);
+    } finally {
+      this.renderer.setClearColor(previousClearColor, previousClearAlpha);
+      this.renderer.setRenderTarget(previousTarget);
+      this.renderer.autoClear = previousAutoClear;
+    }
+  }
+
+  clearTarget() {
+    this.flushPendingUvPaint();
+    this.end();
+    this.clearRenderTarget();
+    this.targetOwner = null;
   }
 
   clear() {
