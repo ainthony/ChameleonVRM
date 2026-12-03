@@ -221,6 +221,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     if (surfacePreviewTimer != null) { clearTimeout(surfacePreviewTimer); surfacePreviewTimer = null; }
     if (surfaceCanvasDrawTimer != null) { clearTimeout(surfaceCanvasDrawTimer); surfaceCanvasDrawTimer = null; }
     if (surfacePaintMode) { surfacePaintMode = false; onSurfacePaintModeChange(false); if (previewCanvas) previewCanvas.style.cursor = ''; }
+    onSurfacePreviewEnd();
     surfaceOverlayObserver?.disconnect(); surfaceOverlayObserver = null;
     surfaceOverlayCanvas?._removeResizeListener?.();
     surfaceOverlayCanvas?.remove(); surfaceOverlayCanvas = null;
@@ -1342,12 +1343,19 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
 
     const pathObject = draft?.type === 'path' ? draft : activeLayer(data).objects.find((obj) => obj.id === selectedId && obj.type === 'path');
     if (pathObject?.points?.length) {
-      const pts = pathObject.points.filter((point) => point.surfaceScreen).map((point) => ({
-        ...point,
-        screen: { x: point.surfaceScreen.x * rect.width, y: point.surfaceScreen.y * rect.height },
-        screenIn: point.surfaceInScreen ? { x: point.surfaceInScreen.x * rect.width, y: point.surfaceInScreen.y * rect.height } : null,
-        screenOut: point.surfaceOutScreen ? { x: point.surfaceOutScreen.x * rect.width, y: point.surfaceOutScreen.y * rect.height } : null,
-      }));
+      const pts = pathObject.points.map((point) => {
+        const projected = point.surfaceAnchor && surfaceProject ? surfaceProject(point.surfaceAnchor) : null;
+        const projectedIn = point.surfaceInAnchor && surfaceProject ? surfaceProject(point.surfaceInAnchor) : null;
+        const projectedOut = point.surfaceOutAnchor && surfaceProject ? surfaceProject(point.surfaceOutAnchor) : null;
+        const screen = projected || point.surfaceScreen;
+        if (!screen) return null;
+        return {
+          ...point,
+          screen: { x: screen.x * rect.width, y: screen.y * rect.height },
+          screenIn: projectedIn ? { x: projectedIn.x * rect.width, y: projectedIn.y * rect.height } : point.surfaceInScreen ? { x: point.surfaceInScreen.x * rect.width, y: point.surfaceInScreen.y * rect.height } : null,
+          screenOut: projectedOut ? { x: projectedOut.x * rect.width, y: projectedOut.y * rect.height } : point.surfaceOutScreen ? { x: point.surfaceOutScreen.x * rect.width, y: point.surfaceOutScreen.y * rect.height } : null,
+        };
+      }).filter(Boolean);
       if (pts.length) {
         if (draft?.type === 'path' && surfacePointerScreen && tool === 'pen') {
           const last = pts.at(-1).screen;
@@ -1584,7 +1592,13 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
         delete strokeBrush.tipFrames;
       }
       const stroke = { id: newId(), points: [sample], color: maskMode ? maskColorCss() : brushColor, width: brushWidth, opacity: brushOpacity, brush: strokeBrush, erase: tool === 'eraser', mirrorX, mirrorY };
-      layer.strokes.push(stroke); gesture = { kind: 'stroke', stroke }; if (surfacePaintMode) updateSurfacePaintPreview(false); else if (maskMode) refreshMaskOutput(false); draw(); return;
+      layer.strokes.push(stroke); gesture = { kind: 'stroke', stroke };
+      if (surfacePaintMode) {
+        onSurfacePreviewStart({ color: stroke.color, opacity: stroke.opacity, brush: { ...strokeBrush, size: brushWidth }, erase: stroke.erase });
+        const surfaceHit = surfacePointFromEvent(ev);
+        if (surfaceHit) onSurfacePreview(surfaceHit, sample.pressure);
+      } else if (maskMode) refreshMaskOutput(false);
+      draw(); return;
     }
     if (tool === 'pen') {
       if (!draft) {
@@ -1598,7 +1612,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       draft.cursor = null;
       const pressure = ev.pointerType === 'pen' ? clamp(Number(ev.pressure) > 0 ? Number(ev.pressure) : 0.5, 0.05, 1, 1) : 1;
       const surfaceScreen = surfacePaintMode && ev.currentTarget === previewCanvas ? surfaceLocalPoint(ev) : null;
-      const anchor = { x: p.x, y: p.y, pressure, tiltX: Number(ev.tiltX) || 0, tiltY: Number(ev.tiltY) || 0, twist: Number(ev.twist) || 0, in: { x: p.x, y: p.y }, out: { x: p.x, y: p.y }, ...(surfaceScreen ? { surfaceScreen } : {}) };
+      const anchor = { x: p.x, y: p.y, pressure, tiltX: Number(ev.tiltX) || 0, tiltY: Number(ev.tiltY) || 0, twist: Number(ev.twist) || 0, in: { x: p.x, y: p.y }, out: { x: p.x, y: p.y }, ...(surfaceScreen ? { surfaceScreen, surfaceAnchor: surfaceAnchorFromEvent(ev) } : {}) };
       draft.points.push(anchor); finishPathBtn.disabled = draft.points.length < 2; gesture = { kind: 'pen-handle', anchor, start: p, moved: false }; if (surfacePaintMode) updateSurfacePaintPreview(true); else if (maskMode) refreshMaskOutput(false, true); draw(); return;
     }
     if (tool === 'rect' || tool === 'ellipse') {
@@ -1671,7 +1685,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
           || Math.abs(sample.tiltX - (last.tiltX || 0)) > 1
           || Math.abs(sample.tiltY - (last.tiltY || 0)) > 1) pts.push(sample);
       }
-      if (surfacePaintMode) updateSurfacePaintPreview(false); else if (maskMode) refreshMaskOutput(false);
+      if (!surfacePaintMode && maskMode) refreshMaskOutput(false);
       requestSurfaceEditorDraw();
     } else if (gesture.kind === 'pen-handle') {
       draft.cursor = null;
@@ -1686,6 +1700,8 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
           const sx = handleScreen.x - anchorScreen.x, sy = handleScreen.y - anchorScreen.y;
           gesture.anchor.surfaceOutScreen = handleScreen;
           gesture.anchor.surfaceInScreen = { x: anchorScreen.x - sx, y: anchorScreen.y - sy };
+          gesture.anchor.surfaceOutAnchor = surfaceAnchorFromEvent(ev);
+          gesture.anchor.surfaceInAnchor = null;
         }
         if (ev.pointerType === 'pen' && Number(ev.pressure) > 0) gesture.anchor.pressure = clamp(Number(ev.pressure), 0.05, 1, 1);
         gesture.anchor.tiltX = Number(ev.tiltX) || 0; gesture.anchor.tiltY = Number(ev.tiltY) || 0; gesture.anchor.twist = Number(ev.twist) || 0;
@@ -1705,9 +1721,15 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       const obj = layer.objects.find((x) => x.id === selectedId); if (!obj) return;
       const pt = obj.points[gesture.handle.index], dx = p.x - gesture.last.x, dy = p.y - gesture.last.y;
       if (gesture.handle.kind === 'anchor') {
-        pt.x += dx; pt.y += dy;
+        pt.x = p.x; pt.y = p.y;
         for (const k of ['in','out']) if (pt[k]) { pt[k].x += dx; pt[k].y += dy; }
-      } else { pt[gesture.handle.key] = { x: p.x, y: p.y }; }
+        const nextAnchor = surfaceAnchorFromEvent(ev);
+        if (nextAnchor) pt.surfaceAnchor = nextAnchor;
+      } else {
+        pt[gesture.handle.key] = { x: p.x, y: p.y };
+        const nextAnchor = surfaceAnchorFromEvent(ev);
+        if (nextAnchor) pt[gesture.handle.key === 'in' ? 'surfaceInAnchor' : 'surfaceOutAnchor'] = nextAnchor;
+      }
       gesture.last = p; if (surfacePaintMode) updateSurfacePaintPreview(false); else if (maskMode) refreshMaskOutput(false); requestSurfaceEditorDraw();
     } else if (gesture.kind === 'resize') {
       const obj = layer.objects.find((x) => x.id === selectedId); if (!obj) return;
@@ -1750,6 +1772,10 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     try { return surfaceRaycast(ev.clientX, ev.clientY, g, width, height); }
     catch (err) { console.warn('[texture paint] surface raycast failed:', err); return null; }
   }
+  function surfaceAnchorFromEvent(ev) {
+    const hit = ev && surfaceEventCoords.get(ev);
+    return hit?.surfaceAnchor ?? null;
+  }
   function surfacePointerDown(ev) {
     if (!surfacePaintMode || ev.button !== 0 || !previewCanvas) return;
     surfacePointerScreen = surfaceLocalPoint(ev);
@@ -1762,6 +1788,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     previewCanvas.setPointerCapture?.(ev.pointerId);
     surfaceEventCoords.set(ev, point);
     pointerDown(ev);
+    if ((tool === 'brush' || tool === 'eraser') && point) onSurfacePreview(point, ev.pointerType === 'pen' && Number(ev.pressure) > 0 ? ev.pressure : 1);
     drawSurfaceOverlay();
   }
   function makeSurfaceSyntheticEvent(ev, point) {
@@ -1810,17 +1837,22 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       const synthetic = makeSurfaceSyntheticEvent(ev, point);
       surfaceEventCoords.set(synthetic, point);
       pointerDown(synthetic);
+      if ((tool === 'brush' || tool === 'eraser') && point) onSurfacePreview(point, ev.pointerType === 'pen' && Number(ev.pressure) > 0 ? ev.pressure : 1);
       surfaceNeedsNewSegment = false;
       lastSurfaceSample = { x: ev.clientX, y: ev.clientY, uv: point };
       return;
     }
     if (surfacePointerId === ev.pointerId || surfacePointerId == null) pointerMove(ev);
+    if (surfacePointerId === ev.pointerId && gesture?.kind === 'stroke' && (tool === 'brush' || tool === 'eraser')) {
+      onSurfacePreview(point, ev.pointerType === 'pen' && Number(ev.pressure) > 0 ? ev.pressure : 1);
+    }
     if (surfacePointerId === ev.pointerId) lastSurfaceSample = { x: ev.clientX, y: ev.clientY, uv: point };
     drawSurfaceOverlay();
   }
   function surfacePointerUp(ev) {
     if (surfacePointerId !== ev.pointerId) return;
     if (gesture) pointerUp();
+    onSurfacePreviewEnd();
     surfacePointerId = null;
     surfaceNeedsNewSegment = false;
     lastSurfaceSample = null;
