@@ -1717,7 +1717,13 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       const stroke = { id: newId(), points: [sample], color: maskMode ? maskColorCss() : brushColor, width: brushWidth, opacity: brushOpacity, brush: strokeBrush, erase: tool === 'eraser', mirrorX, mirrorY };
       layer.strokes.push(stroke); gesture = { kind: 'stroke', stroke };
       if (surfacePaintMode) {
-        onSurfacePreviewStart({ color: stroke.color, opacity: stroke.opacity, brush: { ...strokeBrush, size: brushWidth }, erase: stroke.erase });
+        const resource = strokeBrush.tipResourceId ? data.brushResources?.[strokeBrush.tipResourceId] : null;
+        onSurfacePreviewStart({
+          color: stroke.color,
+          opacity: stroke.opacity,
+          brush: { ...strokeBrush, tipDataUrl: resource?.tipDataUrl || strokeBrush.tipDataUrl || resource?.tipFrames?.[0], size: brushWidth },
+          erase: stroke.erase,
+        });
         const surfaceHit = surfaceEventCoords.get(ev) ?? surfacePointFromEvent(ev);
         if (surfaceHit) onSurfacePreview(surfaceHit, sample.pressure);
       } else if (maskMode) refreshMaskOutput(false);
