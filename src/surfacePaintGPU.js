@@ -166,6 +166,7 @@ export class SurfacePaintGPU {
     this.lastScreen = null;
     this.tipImage = null;
     this.tipHasTransparency = false;
+    this.requestedTipSrc = null;
     this.lastSample = null;
     this.forceFullUpload = false;
     this.pendingUvStart = null;
@@ -239,6 +240,7 @@ export class SurfacePaintGPU {
   }
 
   loadTip(src, brush = {}) {
+    this.requestedTipSrc = src || null;
     if (!src) {
       this.material.uniforms.uUseTip.value = 0;
       this.uvMaterial.uniforms.uUseTip.value = 0;
@@ -258,9 +260,11 @@ export class SurfacePaintGPU {
       this.uvMaterial.uniforms.uUseTip.value = 1;
       return;
     }
+    this.material.uniforms.uUseTip.value = 0;
+    this.uvMaterial.uniforms.uUseTip.value = 0;
     const image = new Image();
     image.onload = () => {
-      if (!this.active || image.src !== src) return;
+      if (!this.active || this.requestedTipSrc !== src || image.src !== src) return;
       this.tipTexture.image = image;
       this.tipTexture.needsUpdate = true;
       this.material.uniforms.uTip.value = this.tipTexture;
@@ -286,7 +290,11 @@ export class SurfacePaintGPU {
       this.material.uniforms.uUseTip.value = 1;
       this.uvMaterial.uniforms.uUseTip.value = 1;
     };
-    image.onerror = () => { this.material.uniforms.uUseTip.value = 0; this.uvMaterial.uniforms.uUseTip.value = 0; };
+    image.onerror = () => {
+      if (this.requestedTipSrc !== src) return;
+      this.material.uniforms.uUseTip.value = 0;
+      this.uvMaterial.uniforms.uUseTip.value = 0;
+    };
     image.src = src;
     this.tipImage = image;
   }
