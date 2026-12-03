@@ -117,6 +117,8 @@ let surfaceMeshByUuid = new Map();
 let surfaceMeshByKey = new Map();
 let surfaceMeshKeyCache = new WeakMap();
 const surfaceProjectionFrameCache = new WeakMap();
+const surfaceProjectedAnchorCache = new WeakMap();
+const surfaceUvTriangleCache = new WeakMap();
 let surfaceTransformFrame = -1;
 function updateSurfaceWorldMatrices() {
   const frame = Math.floor(performance.now() / 16);
@@ -215,6 +217,109 @@ function rebuildSurfaceMeshCache() {
   });
   surfaceMeshCacheDirty = false;
 }
+function mappedTextureUv(texture, uv) {
+  const result = uv.clone();
+  if (texture) {
+    if (texture.matrixAutoUpdate) texture.updateMatrix();
+    texture.transformUv(result);
+  }
+  return result;
+}
+
+function buildSurfaceUvTriangleIndex(group) {
+  const materials = group?.materials instanceof Set ? [...group.materials] : [...(group?.materials ?? [])];
+  const gridSize = 32;
+  const grid = Array.from({ length: gridSize * gridSize }, () => []);
+  const triangles = [];
+  for (const object of group?.meshes ?? []) {
+    const geometry = object?.geometry;
+    const position = geometry?.attributes?.position;
+    if (!object?.isMesh || !position) continue;
+    const meshMaterials = Array.isArray(object.material) ? object.material : [object.material];
+    const index = geometry.index;
+    const uvTriangle = (faceIndex, materialIndex) => {
+      const material = meshMaterials[materialIndex] ?? meshMaterials[0];
+      if (!material || !materials.includes(material)) return;
+      const texture = material.map ?? group.map ?? null;
+      const channel = Math.max(0, Number(texture?.channel) || 0);
+      const uvAttribute = geometry.attributes[channel === 0 ? 'uv' : `uv${channel}`];
+      if (!uvAttribute) return;
+      const offset = faceIndex * 3;
+      const vertices = [0, 1, 2].map((corner) => {
+        const slot = offset + corner;
+        return index ? index.getX(slot) : slot;
+      });
+      const uvs = vertices.map((vertex) => mappedTextureUv(
+        texture,
+        new THREE.Vector2(uvAttribute.getX(vertex), uvAttribute.getY(vertex))
+      ));
+      const tri = {
+        object,
+        meshKey: surfaceMeshKey(object),
+        faceIndex,
+        vertices,
+        uvs: uvs.map((uv) => [uv.x, uv.y]),
+      };
+      const minX = Math.min(...uvs.map((uv) => uv.x));
+      const maxX = Math.max(...uvs.map((uv) => uv.x));
+      const minY = Math.min(...uvs.map((uv) => uv.y));
+      const maxY = Math.max(...uvs.map((uv) => uv.y));
+      const cell = (v) => Math.max(0, Math.min(gridSize - 1, Math.floor(v * gridSize)));
+      const x0 = cell(minX), x1 = cell(maxX), y0 = cell(minY), y1 = cell(maxY);
+      triangles.push(tri);
+      for (let gy = y0; gy <= y1; gy++) {
+        for (let gx = x0; gx <= x1; gx++) grid[gy * gridSize + gx].push(tri);
+      }
+    };
+    if (Array.isArray(object.material) && geometry.groups?.length) {
+      for (const groupRange of geometry.groups) {
+        const first = Math.max(0, Math.floor(groupRange.start / 3));
+        const last = Math.min(
+          Math.ceil(position.count / 3),
+          Math.ceil((groupRange.start + groupRange.count) / 3)
+        );
+        for (let face = first; face < last; face++) uvTriangle(face, groupRange.materialIndex ?? 0);
+      }
+    } else {
+      const faceCount = Math.floor((index?.count ?? position.count) / 3);
+      for (let face = 0; face < faceCount; face++) uvTriangle(face, 0);
+    }
+  }
+  return { gridSize, grid, triangles };
+}
+
+function surfaceAnchorFromUv(group, pixelX, pixelY, textureWidth, textureHeight) {
+  if (!group || !(textureWidth > 0) || !(textureHeight > 0)) return null;
+  let index = surfaceUvTriangleCache.get(group);
+  if (!index) {
+    index = buildSurfaceUvTriangleIndex(group);
+    surfaceUvTriangleCache.set(group, index);
+  }
+  const px = pixelX / textureWidth, py = pixelY / textureHeight;
+  const gx = Math.max(0, Math.min(index.gridSize - 1, Math.floor(px * index.gridSize)));
+  const gy = Math.max(0, Math.min(index.gridSize - 1, Math.floor(py * index.gridSize)));
+  const candidates = index.grid[gy * index.gridSize + gx] ?? [];
+  for (const tri of candidates) {
+    const [a, b, c] = tri.uvs;
+    const denominator = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
+    if (Math.abs(denominator) < 1e-10) continue;
+    const w0 = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (py - c[1])) / denominator;
+    const w1 = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (py - c[1])) / denominator;
+    const w2 = 1 - w0 - w1;
+    if (w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4) continue;
+    return {
+      meshUuid: tri.object.uuid,
+      meshKey: tri.meshKey,
+      faceIndex: tri.faceIndex,
+      vertices: tri.vertices,
+      barycentric: [w0, w1, w2],
+      uv: { x: px, y: py },
+      uvVertices: tri.uvs,
+    };
+  }
+  return null;
+}
+
 function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) {
   let materialSet = group?.materials instanceof Set ? group.materials : null;
   if (!materialSet && group && typeof group === 'object') {
@@ -248,8 +353,12 @@ function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) 
     // texture group, do not skip it and accidentally paint through the model.
     if (!materialSet.has(material) || !hit.uv) return null;
     const object = hit.object;
-    const uv = object.geometry?.attributes?.uv;
-    if (!uv) return null;
+    const texture = material.map ?? group.map ?? null;
+    const channel = Math.max(0, Number(texture?.channel) || 0);
+    const uvAttribute = object.geometry?.attributes?.[channel === 0 ? 'uv' : `uv${channel}`];
+    const hitUv = channel === 0 ? hit.uv : (hit.uv1 ?? hit.uv);
+    if (!uvAttribute || !hitUv) return null;
+    const paintUv = mappedTextureUv(texture, hitUv);
     object.updateWorldMatrix(true, false);
     const a = object.getVertexPosition ? object.getVertexPosition(hit.face.a, new THREE.Vector3()) : new THREE.Vector3().fromBufferAttribute(object.geometry.attributes.position, hit.face.a);
     const b = object.getVertexPosition ? object.getVertexPosition(hit.face.b, new THREE.Vector3()) : new THREE.Vector3().fromBufferAttribute(object.geometry.attributes.position, hit.face.b);
@@ -265,9 +374,9 @@ function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) 
     const rectX = (clientX - rect.left) / rect.width;
     const rectY = (clientY - rect.top) / rect.height;
     return {
-      x: Math.max(0, Math.min(textureWidth - 1, hit.uv.x * textureWidth)),
-      y: Math.max(0, Math.min(textureHeight - 1, hit.uv.y * textureHeight)),
-      uv: { x: hit.uv.x, y: hit.uv.y },
+      x: Math.max(0, Math.min(textureWidth - 1, paintUv.x * textureWidth)),
+      y: Math.max(0, Math.min(textureHeight - 1, paintUv.y * textureHeight)),
+      uv: { x: paintUv.x, y: paintUv.y },
       meshUuid: object.uuid,
       faceIndex: hit.faceIndex,
       world: { x: hit.point.x, y: hit.point.y, z: hit.point.z },
@@ -279,11 +388,11 @@ function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) 
         faceIndex: hit.faceIndex,
         vertices: [hit.face.a, hit.face.b, hit.face.c],
         barycentric,
-        uv: { x: hit.uv.x, y: hit.uv.y },
+        uv: { x: paintUv.x, y: paintUv.y },
         uvVertices: [
-          [uv.getX(hit.face.a), uv.getY(hit.face.a)],
-          [uv.getX(hit.face.b), uv.getY(hit.face.b)],
-          [uv.getX(hit.face.c), uv.getY(hit.face.c)],
+          mappedTextureUv(texture, new THREE.Vector2(uvAttribute.getX(hit.face.a), uvAttribute.getY(hit.face.a))).toArray(),
+          mappedTextureUv(texture, new THREE.Vector2(uvAttribute.getX(hit.face.b), uvAttribute.getY(hit.face.b))).toArray(),
+          mappedTextureUv(texture, new THREE.Vector2(uvAttribute.getX(hit.face.c), uvAttribute.getY(hit.face.c))).toArray(),
         ],
       },
     };
@@ -296,9 +405,11 @@ function projectSurfaceAnchor(anchor) {
   const object = surfaceMeshByUuid.get(anchor.meshUuid) || (anchor.meshKey ? surfaceMeshByKey.get(anchor.meshKey) : null);
   if (!object?.geometry?.attributes?.position) return null;
   updateSurfaceWorldMatrices();
+  const cachedProjection = surfaceProjectedAnchorCache.get(anchor);
+  if (cachedProjection?.frame === surfaceTransformFrame) return cachedProjection.value;
   object.updateWorldMatrix(true, false);
   if (object.skeleton) {
-    const poseFrame = Math.floor(performance.now() / 8);
+    const poseFrame = Math.floor(performance.now() / 16);
     if (surfaceProjectionFrameCache.get(object) !== poseFrame) {
       object.skeleton.update();
       surfaceProjectionFrameCache.set(object, poseFrame);
@@ -315,7 +426,9 @@ function projectSurfaceAnchor(anchor) {
   }
   position.project(camera);
   if (position.z < -1 || position.z > 1) return null;
-  return { x: position.x * 0.5 + 0.5, y: 0.5 - position.y * 0.5 };
+  const result = { x: position.x * 0.5 + 0.5, y: 0.5 - position.y * 0.5 };
+  surfaceProjectedAnchorCache.set(anchor, { frame: surfaceTransformFrame, value: result });
+  return result;
 }
 
 // The avatar lives in avatarRoot so user rotation/position never fights the
