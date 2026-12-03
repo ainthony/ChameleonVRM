@@ -1626,14 +1626,13 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     // During direct brush/eraser strokes, the 3D model is updated by the GPU
     // render target. Re-rasterizing the full UV document 20 times/second adds
     // CPU work without improving the on-model preview.
-    if (gesture?.kind === 'stroke' && (tool === 'brush' || tool === 'eraser')) return;
     if (surfaceCanvasDrawTimer != null) return;
     // The 3D overlay stays immediate, while the secondary UV canvas redraws at
     // a bounded rate instead of re-rasterizing the whole document per pointer event.
     surfaceCanvasDrawTimer = window.setTimeout(() => {
       surfaceCanvasDrawTimer = null;
       draw();
-    }, 50);
+    }, 33);
   }
   function flushSurfacePaintPreview(includeDraft = surfacePreviewPendingDraft) {
     surfacePreviewPendingDraft = false;
