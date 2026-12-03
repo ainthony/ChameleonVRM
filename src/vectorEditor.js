@@ -1247,6 +1247,9 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   function insertPointOnPath(object, target, surfaceAnchor = null, screen = null) {
     if (!object || object.type !== 'path' || object.points.length < 2) return false;
     const points = object.points;
+    // A double-click on an existing anchor selects it; it should not create
+    // a near-duplicate point that makes the curve unstable.
+    if (points.some((point) => Math.hypot(point.x - target.x, point.y - target.y) < Math.max(7, width / 500))) return false;
     const segmentCount = points.length - 1 + (object.closed ? 1 : 0);
     let best = null;
     for (let index = 0; index < segmentCount; index++) {
