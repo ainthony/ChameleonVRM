@@ -173,8 +173,8 @@ export class SurfacePaintGPU {
   begin({ color = '#ffffff', opacity = 1, brush = {}, erase = false } = {}) {
     this.clear();
     this.active = true;
-    this.points.visible = true;
     this.erase = !!erase;
+    this.points.visible = this.erase;
     this.material.uniforms.uColor.value.set(color);
     this.material.uniforms.uErasePreview.value = erase ? 1 : 0;
     this.uvMaterial.uniforms.uColor.value.set(color);
@@ -233,6 +233,7 @@ export class SurfacePaintGPU {
       this.material.uniforms.uTipColor.value = 0;
       this.uvMaterial.uniforms.uTipColor.value = 0;
       this.material.uniforms.uTipLumaMask.value = 0;
+      this.uvMaterial.uniforms.uTipLumaMask.value = 0;
       return;
     }
     if (this.tipImage?.src === src && this.tipImage.complete) {
@@ -242,6 +243,7 @@ export class SurfacePaintGPU {
       this.uvMaterial.uniforms.uTipColor.value = brush.preserveColor ? 1 : 0;
       this.uvMaterial.uniforms.uTipLumaMask.value = brush.colorAsMask === true || (!this.tipHasTransparency && !brush.preserveColor) ? 1 : 0;
       this.material.uniforms.uUseTip.value = 1;
+      this.uvMaterial.uniforms.uUseTip.value = 1;
       return;
     }
     const image = new Image();
@@ -270,8 +272,9 @@ export class SurfacePaintGPU {
         this.uvMaterial.uniforms.uTipLumaMask.value = brush.colorAsMask ? 1 : 0;
       }
       this.material.uniforms.uUseTip.value = 1;
+      this.uvMaterial.uniforms.uUseTip.value = 1;
     };
-    image.onerror = () => { this.material.uniforms.uUseTip.value = 0; };
+    image.onerror = () => { this.material.uniforms.uUseTip.value = 0; this.uvMaterial.uniforms.uUseTip.value = 0; };
     image.src = src;
     this.tipImage = image;
   }
@@ -425,6 +428,7 @@ export class SurfacePaintGPU {
     this.lastScreen = null;
     this.lastSample = null;
     this.material.uniforms.uUseTip.value = 0;
+    this.uvMaterial.uniforms.uUseTip.value = 0;
   }
 
   clear() {
