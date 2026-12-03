@@ -286,6 +286,7 @@ function drawVariableWidthPath(ctx, obj) {
     left.push({x:current.x+nx*current.radius,y:current.y+ny*current.radius});
     right.push({x:current.x-nx*current.radius,y:current.y-ny*current.radius});
   }
+  ctx.fillStyle = ctx.strokeStyle;
   ctx.beginPath();
   ctx.moveTo(left[0].x,left[0].y);
   for (let i=1;i<left.length;i++) ctx.lineTo(left[i].x,left[i].y);
