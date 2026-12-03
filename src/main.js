@@ -41,6 +41,7 @@ import { enhanceSliders } from './sliderNumber.js';
 import { enhanceDuals } from './rangeDual.js';
 import { History } from './history.js';
 import { confirmDialog } from './dialog.js';
+import { SurfacePaintGPU } from './surfacePaintGPU.js';
 
 enhanceSliders(); // a typing box beside every slider
 
@@ -91,6 +92,7 @@ setRatio();
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 
 const scene = new THREE.Scene();
+const surfacePaintGPU = new SurfacePaintGPU(scene, renderer);
 const camera = new THREE.PerspectiveCamera(30, 1, 0.05, 40);
 camera.position.set(0, 1.35, 1.0);
 let camDist = 1.0;
@@ -105,13 +107,16 @@ const surfaceRaycaster = new THREE.Raycaster();
 const surfacePointer = new THREE.Vector2();
 let surfacePaintModeActive = false;
 let visibleSurfaceMeshes = [];
+let surfaceMeshByUuid = new Map();
 let surfaceMeshCacheDirty = true;
 function rebuildSurfaceMeshCache() {
   visibleSurfaceMeshes = [];
+  surfaceMeshByUuid = new Map();
   if (avatarRoot) avatarRoot.traverse((object) => {
     if (!object.isMesh || !object.geometry?.attributes?.uv) return;
     for (let parent = object; parent; parent = parent.parent) if (parent.visible === false) return;
     visibleSurfaceMeshes.push(object);
+    surfaceMeshByUuid.set(object.uuid, object);
   });
   surfaceMeshCacheDirty = false;
 }
@@ -135,15 +140,59 @@ function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) 
     // The first visible surface is authoritative. If it belongs to another
     // texture group, do not skip it and accidentally paint through the model.
     if (!materialSet.has(material) || !hit.uv) return null;
+    const object = hit.object;
+    object.updateWorldMatrix(true, false);
+    const a = object.getVertexPosition ? object.getVertexPosition(hit.face.a, new THREE.Vector3()) : new THREE.Vector3().fromBufferAttribute(object.geometry.attributes.position, hit.face.a);
+    const b = object.getVertexPosition ? object.getVertexPosition(hit.face.b, new THREE.Vector3()) : new THREE.Vector3().fromBufferAttribute(object.geometry.attributes.position, hit.face.b);
+    const c = object.getVertexPosition ? object.getVertexPosition(hit.face.c, new THREE.Vector3()) : new THREE.Vector3().fromBufferAttribute(object.geometry.attributes.position, hit.face.c);
+    a.applyMatrix4(object.matrixWorld); b.applyMatrix4(object.matrixWorld); c.applyMatrix4(object.matrixWorld);
+    const v0 = b.clone().sub(a), v1 = c.clone().sub(a), v2 = hit.point.clone().sub(a);
+    const d00 = v0.dot(v0), d01 = v0.dot(v1), d11 = v1.dot(v1), d20 = v2.dot(v0), d21 = v2.dot(v1);
+    const denominator = d00 * d11 - d01 * d01;
+    const v = Math.abs(denominator) > 1e-12 ? (d11 * d20 - d01 * d21) / denominator : 0;
+    const w = Math.abs(denominator) > 1e-12 ? (d00 * d21 - d01 * d20) / denominator : 0;
+    const barycentric = [1 - v - w, v, w];
+    const normal = hit.face.normal.clone().applyMatrix3(new THREE.Matrix3().getNormalMatrix(object.matrixWorld)).normalize();
+    const rectX = (clientX - rect.left) / rect.width;
+    const rectY = (clientY - rect.top) / rect.height;
     return {
       x: Math.max(0, Math.min(textureWidth - 1, hit.uv.x * textureWidth)),
       y: Math.max(0, Math.min(textureHeight - 1, hit.uv.y * textureHeight)),
       uv: { x: hit.uv.x, y: hit.uv.y },
-      meshUuid: hit.object.uuid,
+      meshUuid: object.uuid,
       faceIndex: hit.faceIndex,
+      world: { x: hit.point.x, y: hit.point.y, z: hit.point.z },
+      normal: { x: normal.x, y: normal.y, z: normal.z },
+      screen: { x: rectX, y: rectY },
+      surfaceAnchor: {
+        meshUuid: object.uuid,
+        faceIndex: hit.faceIndex,
+        vertices: [hit.face.a, hit.face.b, hit.face.c],
+        barycentric,
+        uv: { x: hit.uv.x, y: hit.uv.y },
+      },
     };
   }
   return null;
+}
+function projectSurfaceAnchor(anchor) {
+  if (!anchor?.meshUuid || !Array.isArray(anchor.vertices) || !Array.isArray(anchor.barycentric)) return null;
+  if (surfaceMeshCacheDirty) rebuildSurfaceMeshCache();
+  const object = surfaceMeshByUuid.get(anchor.meshUuid);
+  if (!object?.geometry?.attributes?.position) return null;
+  object.updateWorldMatrix(true, false);
+  const vertices = anchor.vertices;
+  const bary = anchor.barycentric;
+  const position = new THREE.Vector3();
+  for (let i = 0; i < 3; i++) {
+    const vertex = object.getVertexPosition
+      ? object.getVertexPosition(vertices[i], new THREE.Vector3())
+      : new THREE.Vector3().fromBufferAttribute(object.geometry.attributes.position, vertices[i]);
+    position.addScaledVector(vertex.applyMatrix4(object.matrixWorld), Number(bary[i]) || 0);
+  }
+  position.project(camera);
+  if (position.z < -1 || position.z > 1) return null;
+  return { x: position.x * 0.5 + 0.5, y: 0.5 - position.y * 0.5 };
 }
 
 // The avatar lives in avatarRoot so user rotation/position never fights the
@@ -961,6 +1010,10 @@ initTexturePanel({
   onToggleAnimations: (paused) => setAnimationsFrozen(paused),
   onSurfacePaintModeChange: setSurfacePaintModeActive,
   surfaceRaycast: raycastSurfaceUv,
+  surfaceProject: projectSurfaceAnchor,
+  onSurfacePreviewStart: (options) => surfacePaintGPU.begin(options),
+  onSurfacePreview: (sample, pressure) => surfacePaintGPU.add(sample, pressure),
+  onSurfacePreviewEnd: () => surfacePaintGPU.end(),
 });
 
 // --------------------------------------------------------------- camera ----
