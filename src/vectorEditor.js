@@ -305,6 +305,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     if (surfacePaintMode) startSurfaceOverlayLoop();
     else {
       stopSurfaceOverlayLoop();
+      drawSurfaceOverlay(); // clears projected handles/lines from the live-model overlay
       if (!maskMode) persistCurrentTarget(true);
       onSurfacePreviewEnd(g, { keepTexture: false });
     }
@@ -1791,7 +1792,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       symmetryDrag = axis; gesture = { kind: 'symmetry-axis', axis }; status.textContent = `Dragging ${axis.toUpperCase()} symmetry axis.`; return;
     }
     if (maskMode && !maskTargetLayer) { status.textContent = 'Add a texture-effect layer before drawing a mask.'; return; }
-    if (surfacePaintMode && !maskMode && g.paintVisible === false && ['brush','eraser','pen','rect','ellipse'].includes(tool)) manager.setPaintVisible?.(g, true);
+    if (!maskMode && g.paintVisible === false && ['brush','eraser','pen','rect','ellipse'].includes(tool)) manager.setPaintVisible?.(g, true);
     if (maskMode && (maskTargetLayer?._maskEditRevision ?? 0) !== maskTargetRevision) { status.textContent = 'The source mask changed. Close and reopen Draw Mask before editing it.'; return; }
     if (!maskMode && sourceIsLocked()) { status.textContent = 'The selected source texture is locked. Unlock it in the layer list first.'; return; }
     if (layer.locked) { status.textContent = 'This layer is locked. Unlock it in the layer list first.'; return; }
