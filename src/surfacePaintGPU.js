@@ -125,7 +125,7 @@ export class SurfacePaintGPU {
         '  gl_PointSize = clamp(aSize, 1.0, 512.0);',
         '  vOpacity = aOpacity;',
         '}',
-      ].join('\\n'),
+      ].join('\n'),
       fragmentShader: [
         'uniform vec3 uColor;',
         'uniform sampler2D uTip;',
@@ -148,7 +148,7 @@ export class SurfacePaintGPU {
         '  #include <tonemapping_fragment>',
         '  #include <colorspace_fragment>',
         '}',
-      ].join('\\n'),
+      ].join('\n'),
       transparent: true,
       depthTest: false,
       depthWrite: false,
@@ -220,7 +220,7 @@ export class SurfacePaintGPU {
       this.renderer.setClearColor(previousClearColor, previousClearAlpha);
       this.renderer.setRenderTarget(previousTarget);
       this.renderer.autoClear = previousAutoClear;
-      this.uvPoints.visible = false;
+      this.uvPoints.visible = true;
     }
     this.uvFlushCount = 0;
     this.loadTip(brush.tipDataUrl || null, brush);
