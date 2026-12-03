@@ -88,7 +88,8 @@ const renderer = new THREE.WebGLRenderer({
 });
 // Render resolution follows the performance level (see applyPerf below).
 let level = prefs.perf === 'auto' || !PERF[prefs.perf] ? 'balanced' : prefs.perf;
-const setRatio = () => renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, PERF[level].ratio));
+let surfacePaintResolutionScale = 1;
+const setRatio = () => renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, PERF[level].ratio * surfacePaintResolutionScale));
 setRatio();
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 
@@ -568,6 +569,9 @@ const pointers = new Map();
 let pinch = null;
 function setSurfacePaintModeActive(active) {
   surfacePaintModeActive = !!active;
+  surfacePaintResolutionScale = surfacePaintModeActive ? 0.82 : 1;
+  setRatio();
+  resize();
   if (!surfacePaintModeActive) surfacePaintGPU.end();
   if (surfacePaintModeActive) rebuildSurfaceMeshCache();
   // Clear any in-progress orbit gesture before handing pointer input to the
