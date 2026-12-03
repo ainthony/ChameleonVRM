@@ -93,6 +93,7 @@ export class SurfacePaintGPU {
     this.active = false;
     this.lastScreen = null;
     this.tipImage = null;
+    this.tipHasTransparency = false;
     this.lastSample = null;
     this.forceFullUpload = false;
   }
@@ -116,12 +117,14 @@ export class SurfacePaintGPU {
   loadTip(src, brush = {}) {
     if (!src) {
       this.material.uniforms.uUseTip.value = 0;
+      this.material.uniforms.uTipColor.value = 0;
+      this.material.uniforms.uTipLumaMask.value = 0;
       return;
     }
     if (this.tipImage?.src === src && this.tipImage.complete) {
       this.material.uniforms.uTip.value = this.tipTexture;
       this.material.uniforms.uTipColor.value = brush.preserveColor ? 1 : 0;
-      this.material.uniforms.uTipLumaMask.value = brush.colorAsMask ? 1 : 0;
+      this.material.uniforms.uTipLumaMask.value = brush.colorAsMask === true || (!this.tipHasTransparency && !brush.preserveColor) ? 1 : 0;
       this.material.uniforms.uUseTip.value = 1;
       return;
     }
@@ -140,9 +143,11 @@ export class SurfacePaintGPU {
         const pixels = context.getImageData(0, 0, 32, 32).data;
         let hasTransparency = false;
         for (let i = 3; i < pixels.length; i += 4) if (pixels[i] < 250) { hasTransparency = true; break; }
+        this.tipHasTransparency = hasTransparency;
         const useLuminance = brush.colorAsMask === true || (!hasTransparency && !brush.preserveColor);
         this.material.uniforms.uTipLumaMask.value = useLuminance ? 1 : 0;
       } catch {
+        this.tipHasTransparency = true;
         this.material.uniforms.uTipLumaMask.value = brush.colorAsMask ? 1 : 0;
       }
       this.material.uniforms.uUseTip.value = 1;
@@ -255,6 +260,8 @@ export class SurfacePaintGPU {
     this.active = false;
     this.points.visible = false;
     this.lastScreen = null;
+    this.lastSample = null;
+    this.forceFullUpload = false;
   }
 
   dispose() {
