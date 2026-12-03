@@ -117,6 +117,9 @@ function makeFlat(original) {
     uTint: { value: new THREE.Vector3(0, 0, 0) }, // colorize: hue 0..1, saturation 0..1, amount (0 = off)
     uPaint: { value: whiteTexture() }, // transparent vector / brush artwork in UV space
     uPaintOn: { value: 0 },
+    uLivePaint: { value: whiteTexture() }, // transient GPU render target for the active surface stroke
+    uLivePaintOn: { value: 0 },
+    uLivePaintErase: { value: 0 },
   };
   for (let i = 0; i < MAX_LAYERS; i++) {
     fx[`uLayer${i}`] = { value: whiteTexture() };
@@ -141,7 +144,7 @@ function makeFlat(original) {
       const decls = range
         .map((i) => `uniform sampler2D uLayer${i}; uniform sampler2D uMask${i}; uniform float uOn${i}; uniform float uMode${i}; uniform float uHasMask${i}; uniform float uInvertMask${i}; uniform float uAlpha${i};`)
         .join('\n');
-      common += `\nuniform vec2 uRes;\nuniform float uBaseAlpha;\nuniform vec3 uHsl;\nuniform vec3 uTint;\nuniform sampler2D uPaint;\nuniform float uPaintOn;
+      common += `\nuniform vec2 uRes;\nuniform float uBaseAlpha;\nuniform vec3 uHsl;\nuniform vec3 uTint;\nuniform sampler2D uPaint;\nuniform float uPaintOn;\nuniform sampler2D uLivePaint;\nuniform float uLivePaintOn;\nuniform float uLivePaintErase;
 vec3 colorize( vec3 c ) {
   // Hue and saturation from the tint, lightness from the texture. Lightness is judged in roughly sRGB (sqrt),
   // and HSL to RGB uses the branch-free form, so this stays a handful of cheap maths per pixel.
@@ -186,13 +189,22 @@ vec3 recolor( vec3 c ) {
          ${blend}
          float outAlpha = baseS.a * uBaseAlpha;
          if ( uPaintOn > 0.5 ) { vec4 paintS = texture2D( uPaint, vMapUv ); col = mix( col, paintS.rgb, paintS.a ); outAlpha = paintS.a + outAlpha * ( 1.0 - paintS.a ); }
+         if ( uLivePaintOn > 0.5 ) {
+           vec4 liveS = texture2D( uLivePaint, vMapUv );
+           if ( uLivePaintErase > 0.5 ) {
+             if ( uPaintOn > 0.5 ) { vec4 paintS = texture2D( uPaint, vMapUv ); paintS.a *= ( 1.0 - liveS.a ); outAlpha = paintS.a + outAlpha * ( 1.0 - paintS.a ); }
+           } else {
+             col = mix( col, liveS.rgb, liveS.a );
+             outAlpha = liveS.a + outAlpha * ( 1.0 - liveS.a );
+           }
+         }
          diffuseColor.rgb *= col;
          diffuseColor.a *= outAlpha;`
       );
     }
     shader.fragmentShader = frag.replace('#include <common>', `#include <common>\n${common}`);
   };
-  m.customProgramCacheKey = () => (m.map ? 'flat-fx-v10-mask-invert-alpha-paint' : 'flat-plain-v2');
+  m.customProgramCacheKey = () => (m.map ? 'flat-fx-v11-live-gpu-paint' : 'flat-plain-v2');
   return m;
 }
 
