@@ -1693,6 +1693,10 @@ renderer.setAnimationLoop(() => {
       vrm.update(dt); // applies look-at -> expressions, spring bones, etc.
     }
   }
+  // Surface brush dabs are accumulated as dynamic UV-space points. Flush them
+  // immediately before the model render so the live material samples this frame's
+  // newest paint instead of waiting until pointer-up/commit.
+  surfacePaintGPU.flushPendingUvPaint();
   renderer.render(scene, camera);
   if (needThumb && --needThumb === 0) storeThumb();
 
