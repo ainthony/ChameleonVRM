@@ -1546,6 +1546,10 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   function requestSurfaceEditorDraw() {
     if (!surfacePaintMode) { draw(); return; }
     drawSurfaceOverlay();
+    // During direct brush/eraser strokes, the 3D model is updated by the GPU
+    // render target. Re-rasterizing the full UV document 20 times/second adds
+    // CPU work without improving the on-model preview.
+    if (gesture?.kind === 'stroke' && (tool === 'brush' || tool === 'eraser')) return;
     if (surfaceCanvasDrawTimer != null) return;
     // The 3D overlay stays immediate, while the secondary UV canvas redraws at
     // a bounded rate instead of re-rasterizing the whole document per pointer event.
@@ -2006,7 +2010,9 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   function surfacePointerUp(ev) {
     if (surfacePointerId !== ev.pointerId) return;
     if (gesture) pointerUp();
-    onSurfacePreviewEnd();
+    // Commit the document stroke first, then detach the transient GPU overlay
+    // from this texture group so the completed stroke is not drawn twice.
+    onSurfacePreviewEnd(g);
     surfacePointerId = null;
     surfaceNeedsNewSegment = false;
     lastSurfaceSample = null;
