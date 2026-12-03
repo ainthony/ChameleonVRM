@@ -148,7 +148,7 @@ function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) 
       surfaceMaterialSetCache.set(group, materialSet);
     }
   }
-  if (!vrm || !materialSet.size || !avatarRoot) return null;
+  if (!vrm || !materialSet?.size || !avatarRoot) return null;
   const rect = canvas.getBoundingClientRect();
   if (!rect.width || !rect.height || clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
   surfacePointer.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
@@ -168,6 +168,8 @@ function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) 
     // texture group, do not skip it and accidentally paint through the model.
     if (!materialSet.has(material) || !hit.uv) return null;
     const object = hit.object;
+    const uv = object.geometry?.attributes?.uv;
+    if (!uv) return null;
     object.updateWorldMatrix(true, false);
     const a = object.getVertexPosition ? object.getVertexPosition(hit.face.a, new THREE.Vector3()) : new THREE.Vector3().fromBufferAttribute(object.geometry.attributes.position, hit.face.a);
     const b = object.getVertexPosition ? object.getVertexPosition(hit.face.b, new THREE.Vector3()) : new THREE.Vector3().fromBufferAttribute(object.geometry.attributes.position, hit.face.b);
