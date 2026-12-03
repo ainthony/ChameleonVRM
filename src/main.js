@@ -1027,9 +1027,15 @@ initTexturePanel({
   onSurfacePaintModeChange: setSurfacePaintModeActive,
   surfaceRaycast: raycastSurfaceUv,
   surfaceProject: projectSurfaceAnchor,
-  onSurfacePreviewStart: (options) => surfacePaintGPU.begin(options),
+  onSurfacePreviewStart: (options, group) => {
+    surfacePaintGPU.begin(options);
+    textures.setLivePaintTexture(group, options.erase ? null : surfacePaintGPU.uvRenderTarget?.texture ?? null);
+  },
   onSurfacePreview: (sample, pressure) => surfacePaintGPU.add(sample, pressure),
-  onSurfacePreviewEnd: () => surfacePaintGPU.end(),
+  onSurfacePreviewEnd: (group) => {
+    if (group) textures.clearLivePaintTexture(group);
+    surfacePaintGPU.end();
+  },
 });
 
 // --------------------------------------------------------------- camera ----
