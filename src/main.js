@@ -220,7 +220,9 @@ function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) 
   if (!rect.width || !rect.height || clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
   surfacePointer.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
   camera.updateWorldMatrix(true, false);
-  avatarRoot.updateWorldMatrix(true, true);
+  for (const mesh of visibleSurfaceMeshes) {
+    if (!mesh.userData?.surfaceBvhInstalled) mesh.updateWorldMatrix(true, false);
+  }
   surfaceRaycaster.setFromCamera(surfacePointer, camera);
 
   // Cache the whole visible avatar mesh list. Traversing the complete VRM tree
