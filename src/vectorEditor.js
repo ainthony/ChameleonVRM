@@ -1356,6 +1356,10 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   }
 
   function recordPropertyEdit() {
+    if (surfacePaintMode) {
+      const selected = activeLayer(data).objects.find((entry) => entry.id === selectedId && entry.type === 'path');
+      if (selected) refreshSurfaceAnchors(selected);
+    }
     const snapshot = copyPaintData(data);
     const current = undoStack[undoIndex];
     if (JSON.stringify(snapshot) !== JSON.stringify(current)) { pushHistory(); if (maskMode) { maskPaintData = copyPaintData(data); refreshMaskOutput(true); } else persistCurrentTarget(true); draw(); }
@@ -2038,7 +2042,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       __uvPoint: point,
     };
   }
-  function surfacePointerMove(ev) {
+  function processSurfacePointerMove(ev) {
     if (!surfacePaintMode || !previewCanvas) return;
     if (surfacePointerId != null && ev.pointerId !== surfacePointerId) return;
     surfacePointerScreen = surfaceLocalPoint(ev);
@@ -2085,8 +2089,45 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     if (surfacePointerId === ev.pointerId) lastSurfaceSample = { x: ev.clientX, y: ev.clientY, uv: point };
     drawSurfaceOverlay();
   }
+  function surfacePointerMove(ev) {
+    const coalesced = typeof ev.getCoalescedEvents === 'function' ? ev.getCoalescedEvents() : [];
+    const source = coalesced.length ? coalesced[coalesced.length - 1] : ev;
+    pendingSurfaceMove = {
+      pointerId: source.pointerId ?? ev.pointerId,
+      button: source.button ?? ev.button,
+      clientX: source.clientX,
+      clientY: source.clientY,
+      pointerType: source.pointerType || ev.pointerType || 'mouse',
+      pressure: Number(source.pressure ?? ev.pressure) || 0,
+      tiltX: Number(source.tiltX ?? ev.tiltX) || 0,
+      tiltY: Number(source.tiltY ?? ev.tiltY) || 0,
+      twist: Number(source.twist ?? ev.twist) || 0,
+      timeStamp: Number(source.timeStamp ?? ev.timeStamp) || performance.now(),
+      currentTarget: previewCanvas,
+      preventDefault: () => {},
+      stopPropagation: () => {},
+      setPointerCapture: () => {},
+      getCoalescedEvents: () => [],
+    };
+    if (surfaceMoveFrameId != null) return;
+    surfaceMoveFrameId = requestAnimationFrame(() => {
+      surfaceMoveFrameId = null;
+      const sample = pendingSurfaceMove;
+      pendingSurfaceMove = null;
+      if (sample) processSurfacePointerMove(sample);
+    });
+  }
+  function flushPendingSurfaceMove(pointerId) {
+    if (!pendingSurfaceMove || (pointerId != null && pendingSurfaceMove.pointerId !== pointerId)) return;
+    if (surfaceMoveFrameId != null) cancelAnimationFrame(surfaceMoveFrameId);
+    surfaceMoveFrameId = null;
+    const sample = pendingSurfaceMove;
+    pendingSurfaceMove = null;
+    processSurfacePointerMove(sample);
+  }
   function surfacePointerUp(ev) {
     if (surfacePointerId !== ev.pointerId) return;
+    flushPendingSurfaceMove(ev.pointerId);
     if (gesture) pointerUp();
     surfacePointerId = null;
     surfaceNeedsNewSegment = false;
