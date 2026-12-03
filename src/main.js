@@ -180,6 +180,11 @@ function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) 
         vertices: [hit.face.a, hit.face.b, hit.face.c],
         barycentric,
         uv: { x: hit.uv.x, y: hit.uv.y },
+        uvVertices: [
+          [uv.getX(hit.face.a), uv.getY(hit.face.a)],
+          [uv.getX(hit.face.b), uv.getY(hit.face.b)],
+          [uv.getX(hit.face.c), uv.getY(hit.face.c)],
+        ],
       },
     };
   }
