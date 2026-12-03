@@ -111,19 +111,25 @@ let surfacePaintModeActive = false;
 let visibleSurfaceMeshes = [];
 let surfaceMeshByUuid = new Map();
 let surfaceMeshByKey = new Map();
+let surfaceMeshKeyCache = new WeakMap();
 function surfaceMeshKey(object) {
+  const cached = surfaceMeshKeyCache.get(object);
+  if (cached) return cached;
   const path = [];
   for (let node = object; node && node !== avatarRoot; node = node.parent) {
     const index = node.parent?.children.indexOf(node) ?? 0;
     path.push(`${encodeURIComponent(node.name || node.type || 'node')}#${index}`);
   }
-  return path.reverse().join('/');
+  const key = path.reverse().join('/');
+  surfaceMeshKeyCache.set(object, key);
+  return key;
 }
 let surfaceMeshCacheDirty = true;
 function rebuildSurfaceMeshCache() {
   visibleSurfaceMeshes = [];
   surfaceMeshByUuid = new Map();
   surfaceMeshByKey = new Map();
+  surfaceMeshKeyCache = new WeakMap();
   if (avatarRoot) avatarRoot.traverse((object) => {
     if (!object.isMesh || !object.geometry?.attributes?.uv) return;
     for (let parent = object; parent; parent = parent.parent) if (parent.visible === false) return;
