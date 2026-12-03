@@ -18,7 +18,8 @@
     "idb-keyval": "^6.2.1",
     "kalidokit": "^1.1.5",
     "three": "^0.180.0",
-    "upng-js": "^2.1.0"
+    "upng-js": "^2.1.0",
+    "three-mesh-bvh": "^0.10.0"
   },
   "devDependencies": {
     "vite": "^7.0.0"

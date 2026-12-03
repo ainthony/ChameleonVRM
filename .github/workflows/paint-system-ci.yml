@@ -1,0 +1,40 @@
+name: 3D Paint System Build
+
+on:
+  push:
+    branches:
+      - gpu-surface-paint-v2
+      - surface-paint-realtime-v3
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Build application and prepare brush resources
+        run: npm run build
+      - name: Package full source repository
+        run: |
+          mkdir -p release
+          git archive --format=zip --output=release/ChameleonVRM-3d-paint-system.zip HEAD
+          test -s release/ChameleonVRM-3d-paint-system.zip
+      - name: Upload source ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChameleonVRM-3d-paint-system
+          path: release/ChameleonVRM-3d-paint-system.zip
+          if-no-files-found: error
+          retention-days: 14

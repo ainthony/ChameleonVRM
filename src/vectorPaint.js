@@ -170,7 +170,7 @@ function grayscaleCss(color) {
 
 function sampleBezierPath(points, closed = false, brush = {}) {
   if (!Array.isArray(points) || points.length < 2) return (points || []).map((p) => ({ ...p, pressure: Number(p.pressure) || 1 }));
-  const output = [{ ...points[0], pressure: Number(points[0].pressure) || 1 }];
+  const output = [{ ...points[0], pressure: Number(points[0].pressure) || 1, ...(Number.isFinite(Number(points[0].size)) ? { size: Number(points[0].size) } : {}) }];
   const segmentCount = points.length - 1 + (closed ? 1 : 0);
   const size = Math.max(1, Number(brush.size) || 18);
   const targetStep = Math.max(1.5, Math.min(8, size * 0.12));
@@ -191,6 +191,9 @@ function sampleBezierPath(points, closed = false, brush = {}) {
         x: u*u*u*from.x + 3*u*u*t*a.x + 3*u*t*t*b.x + t*t*t*to.x,
         y: u*u*u*from.y + 3*u*u*t*a.y + 3*u*t*t*b.y + t*t*t*to.y,
         pressure: p0 + (p1 - p0) * t,
+        size: Number.isFinite(Number(from.size)) || Number.isFinite(Number(to.size))
+          ? (Number(from.size ?? brush.size ?? 18) + (Number(to.size ?? brush.size ?? 18) - Number(from.size ?? brush.size ?? 18)) * (t * t * (3 - 2 * t)))
+          : undefined,
         tiltX: (Number(from.tiltX) || 0) + ((Number(to.tiltX) || 0) - (Number(from.tiltX) || 0)) * t,
         tiltY: (Number(from.tiltY) || 0) + ((Number(to.tiltY) || 0) - (Number(from.tiltY) || 0)) * t,
         twist: (Number(from.twist) || 0) + ((Number(to.twist) || 0) - (Number(from.twist) || 0)) * t,
@@ -230,6 +233,73 @@ export function renderBrushPathRaster(path, width, height, { mask = false, brush
   drawBrushPath(ctx, path, width, height, { mask, brushResources, applyMirror: true, symmetry });
   ctx.restore();
   return canvas;
+}
+
+/**
+ * Rasterize an editable variable-width Bézier path as one filled outline.
+ * Anchor sizes are interpolated with smoothstep, so adjacent points do not
+ * create abrupt diameter jumps. The document itself remains vector/editable.
+ */
+function drawVariableWidthPath(ctx, obj) {
+  const points = obj.points || [];
+  if (points.length < 2) return;
+  const closed = !!obj.closed;
+  const samples = [];
+  const segments = points.length - 1 + (closed ? 1 : 0);
+  for (let i = 0; i < segments; i++) {
+    const from = points[i];
+    const to = points[(i + 1) % points.length];
+    const c1 = from.out ?? { x: from.x, y: from.y };
+    const c2 = to.in ?? { x: to.x, y: to.y };
+    const estimate = Math.hypot(c1.x - from.x, c1.y - from.y)
+      + Math.hypot(c2.x - c1.x, c2.y - c1.y)
+      + Math.hypot(to.x - c2.x, to.y - c2.y);
+    const steps = Math.max(8, Math.min(256, Math.ceil(estimate / 4)));
+    const sizeA = Math.max(0.25, Number(from.size ?? obj.strokeWidth ?? 2));
+    const sizeB = Math.max(0.25, Number(to.size ?? obj.strokeWidth ?? 2));
+    for (let step = 0; step < steps; step++) {
+      const t = step / steps, u = 1 - t;
+      const x = u*u*u*from.x + 3*u*u*t*c1.x + 3*u*t*t*c2.x + t*t*t*to.x;
+      const y = u*u*u*from.y + 3*u*u*t*c1.y + 3*u*t*t*c2.y + t*t*t*to.y;
+      const dx = 3*u*u*(c1.x-from.x) + 6*u*t*(c2.x-c1.x) + 3*t*t*(to.x-c2.x);
+      const dy = 3*u*u*(c1.y-from.y) + 6*u*t*(c2.y-c1.y) + 3*t*t*(to.y-c2.y);
+      const length = Math.hypot(dx, dy) || 1;
+      const smooth = t*t*(3-2*t);
+      samples.push({ x, y, nx: -dy/length, ny: dx/length, radius: (sizeA + (sizeB-sizeA)*smooth) * 0.5 });
+    }
+  }
+  if (!closed) {
+    const last = points[points.length - 1];
+    const prev = samples[samples.length - 1] || { x: last.x-1, y: last.y, nx: 0, ny: 1 };
+    samples.push({ x:last.x, y:last.y, nx:prev.nx, ny:prev.ny, radius:Math.max(0.25, Number(last.size ?? obj.strokeWidth ?? 2) * 0.5) });
+  }
+  if (samples.length < 2) return;
+  const left = [], right = [];
+  for (let i = 0; i < samples.length; i++) {
+    const current = samples[i];
+    const before = samples[Math.max(0, i-1)];
+    const after = samples[Math.min(samples.length-1, i+1)];
+    let dx = after.x-before.x, dy = after.y-before.y;
+    let len = Math.hypot(dx,dy);
+    if (!len) { dx = -current.ny; dy = current.nx; len = 1; }
+    const nx = -dy/len, ny = dx/len;
+    left.push({x:current.x+nx*current.radius,y:current.y+ny*current.radius});
+    right.push({x:current.x-nx*current.radius,y:current.y-ny*current.radius});
+  }
+  ctx.fillStyle = ctx.strokeStyle;
+  ctx.beginPath();
+  ctx.moveTo(left[0].x,left[0].y);
+  for (let i=1;i<left.length;i++) ctx.lineTo(left[i].x,left[i].y);
+  if (closed) {
+    for (let i=right.length-1;i>=0;i--) ctx.lineTo(right[i].x,right[i].y);
+  } else {
+    const last=samples[samples.length-1], first=samples[0];
+    ctx.quadraticCurveTo(last.x+last.nx*last.radius,last.y+last.ny*last.radius,right[right.length-1].x,right[right.length-1].y);
+    for (let i=right.length-2;i>=0;i--) ctx.lineTo(right[i].x,right[i].y);
+    ctx.quadraticCurveTo(first.x-first.nx*first.radius,first.y-first.ny*first.radius,left[0].x,left[0].y);
+  }
+  ctx.closePath();
+  ctx.fill();
 }
 
 function drawObject(ctx, obj, mask = false, brushResources = {}, width = ctx.canvas.width, height = ctx.canvas.height, symmetry = null) {
@@ -279,10 +349,10 @@ function drawObject(ctx, obj, mask = false, brushResources = {}, width = ctx.can
   }
   if (obj.fill && obj.fill !== 'transparent' && (obj.type !== 'path' || obj.closed)) ctx.fill();
   if (obj.type === 'path' && obj.brush && obj.stroke !== 'transparent') {
-    // The path geometry remains editable. Brush dabs are regenerated from its
-    // Bézier anchors every time the document renders, so size/flow/spacing and
-    // preset changes never bake into the saved vector document.
+    // Krita brush dabs are regenerated from editable Bézier anchors.
     drawBrushPath(ctx, obj, width, height, { mask, brushResources, applyMirror: false, symmetry });
+  } else if (obj.type === 'path' && obj.variableWidth && obj.stroke !== 'transparent') {
+    drawVariableWidthPath(ctx, obj);
   } else if (obj.stroke && obj.stroke !== 'transparent') ctx.stroke();
   ctx.restore();
 }
@@ -430,7 +500,8 @@ function drawBrushStroke(ctx, stroke, width, height, mask, symmetry = null) {
       const opacityPressure = evaluateSensorCurve(pressure, brush.pressureOpacityCurve);
       const flowPressure = evaluateSensorCurve(pressure, brush.pressureFlowCurve);
       const sizeFactor = brush.pressureSize ? (0.18 + sizePressure * 0.82) : 1;
-      const diameter = baseSize * sizeFactor;
+      const pointSize = Number.isFinite(Number(point.size)) ? Number(point.size) : baseSize;
+      const diameter = Math.max(0.1, pointSize * sizeFactor);
       const alphaFactor = (Number(stroke.opacity ?? 1)) * (Number(brush.flow ?? 1))
         * (brush.pressureOpacity ? opacityPressure : 1) * (brush.pressureFlow ? flowPressure : 1);
       const aspect = Math.max(0.1, Math.min(4, Number(brush.aspectRatio ?? 1)));
