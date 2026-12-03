@@ -972,6 +972,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
 
   function setTool(next) {
     if (draft && tool === 'pen') finishPath();
+    if (next === 'brush' || next === 'eraser') { selectedId = null; selectedPointIndex = null; }
     tool = next;
     for (const [id, btn] of Object.entries(toolButtons)) {
       btn.classList.toggle('is-active', id === tool);
@@ -2013,7 +2014,8 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       draft = null; commit(); renderProperties(); return;
     }
     if (kind === 'stroke' || kind === 'move' || kind === 'point' || kind === 'resize') {
-      const gpuBrushStroke = kind === 'stroke' && surfacePaintMode && tool === 'brush' && !maskMode;
+      // The visible world-space dabs are transient; bake the editable UV document on release.
+      const gpuBrushStroke = false;
       commit({ deferSurfaceRaster: gpuBrushStroke });
     }
   }
