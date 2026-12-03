@@ -98,7 +98,7 @@ function pointIn(point, rect, padding = 0) {
 }
 
 /** UV editor for a single texture group. Artwork stays in UV/image pixel space and is saved per avatar. */
-export function openVectorEditor({ group, manager, toast = () => {}, previewCanvas = null, resizePreview = () => {}, texturesPanel = null, onClose = () => {}, onSwitchTexture = () => {}, getCameraState = () => false, onToggleCamera = async () => {}, onResetPosition = () => {}, onTPose = () => {}, getAnimationsPaused = () => false, onToggleAnimations = () => {}, onSurfacePaintModeChange = () => {}, surfaceRaycast = null, surfaceProject = null, onSurfacePreviewStart = () => {}, onSurfacePreview = () => {}, onSurfacePreviewEnd = () => {}, startInMaskMode = false, maskTargetLayer: initialMaskTargetLayer = null }) {
+export function openVectorEditor({ group, manager, toast = () => {}, previewCanvas = null, resizePreview = () => {}, texturesPanel = null, onClose = () => {}, onSwitchTexture = () => {}, getCameraState = () => false, onToggleCamera = async () => {}, onResetPosition = () => {}, onTPose = () => {}, getAnimationsPaused = () => false, onToggleAnimations = () => {}, onSurfacePaintModeChange = () => {}, surfaceRaycast = null, surfaceProject = null, surfaceAnchorFromUv = null, onSurfacePreviewStart = () => {}, onSurfacePreview = () => {}, onSurfacePreviewEnd = () => {}, startInMaskMode = false, maskTargetLayer: initialMaskTargetLayer = null }) {
   const g = group;
   // Texture Paint has three non-destructive document targets: the overlay, the
   // original/base image, and the replacement image. The two source images are
@@ -157,6 +157,9 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   let surfaceCanvasDrawTimer = null;
   let surfacePreviewPendingDraft = false;
   const surfaceEventCoords = new WeakMap();
+  const surfaceAnchorResolutionAttempted = new WeakSet();
+  let surfaceMoveFrameId = null;
+  let pendingSurfaceMove = null;
   let tool = startInMaskMode ? 'pen' : 'select';
   let selectedId = null;
   let selectedPointIndex = null;
@@ -221,6 +224,8 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       refreshMaskOutput(true);
     } else persistCurrentTarget(true);
     if (surfacePreviewFrameId != null) { cancelAnimationFrame(surfacePreviewFrameId); surfacePreviewFrameId = null; }
+    if (surfaceMoveFrameId != null) { cancelAnimationFrame(surfaceMoveFrameId); surfaceMoveFrameId = null; }
+    pendingSurfaceMove = null;
     if (surfaceCanvasDrawTimer != null) { clearTimeout(surfaceCanvasDrawTimer); surfaceCanvasDrawTimer = null; }
     stopSurfaceOverlayLoop();
     if (surfacePaintMode) { surfacePaintMode = false; onSurfacePaintModeChange(false); if (previewCanvas) previewCanvas.style.cursor = ''; }
@@ -1249,7 +1254,12 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     setPointSmooth(selected.point, false, selected.object);
     recordPropertyEdit(); drawSurfaceOverlay(); renderProperties();
   }
+  function anchorForUv(uvPoint) {
+    return surfaceAnchorFromUv?.(g, uvPoint.x, uvPoint.y, width, height) ?? null;
+  }
   function surfaceAnchorAtUv(baseAnchor, uvPoint) {
+    const mapped = anchorForUv(uvPoint);
+    if (mapped) return mapped;
     const uv = baseAnchor?.uvVertices;
     if (!baseAnchor || !Array.isArray(uv) || uv.length !== 3) return null;
     const px = uvPoint.x / width, py = uvPoint.y / height;
@@ -1259,6 +1269,38 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     const w0 = ((b[1]-c[1])*(px-c[0]) + (c[0]-b[0])*(py-c[1])) / denominator;
     const w1 = ((c[1]-a[1])*(px-c[0]) + (a[0]-c[0])*(py-c[1])) / denominator;
     return { ...baseAnchor, barycentric: [w0, w1, 1-w0-w1], uv: { x:px, y:py } };
+  }
+  function refreshSurfaceAnchors(object) {
+    if (!surfaceAnchorFromUv || object?.type !== 'path') return;
+    for (const point of object.points ?? []) {
+      const anchor = anchorForUv(point);
+      if (anchor) point.surfaceAnchor = anchor;
+      if (point.in) {
+        const handle = anchorForUv(point.in);
+        if (handle) point.surfaceInAnchor = handle;
+      }
+      if (point.out) {
+        const handle = anchorForUv(point.out);
+        if (handle) point.surfaceOutAnchor = handle;
+      }
+    }
+  }
+  function ensureSurfaceAnchors(object) {
+    if (!surfacePaintMode || !surfaceAnchorFromUv || object?.type !== 'path') return;
+    for (const point of object.points ?? []) {
+      if (!point.surfaceAnchor && !surfaceAnchorResolutionAttempted.has(point)) {
+        surfaceAnchorResolutionAttempted.add(point);
+        point.surfaceAnchor = anchorForUv(point);
+      }
+      if (point.in && !point.surfaceInAnchor && !surfaceAnchorResolutionAttempted.has(point.in)) {
+        surfaceAnchorResolutionAttempted.add(point.in);
+        point.surfaceInAnchor = anchorForUv(point.in);
+      }
+      if (point.out && !point.surfaceOutAnchor && !surfaceAnchorResolutionAttempted.has(point.out)) {
+        surfaceAnchorResolutionAttempted.add(point.out);
+        point.surfaceOutAnchor = anchorForUv(point.out);
+      }
+    }
   }
   function insertPointOnPath(object, target, surfaceAnchor = null, screen = null) {
     if (!object || object.type !== 'path' || object.points.length < 2) return false;
@@ -1491,6 +1533,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
 
     const pathObject = draft?.type === 'path' ? draft : activeLayer(data).objects.find((obj) => obj.id === selectedId && obj.type === 'path');
     if (pathObject?.points?.length) {
+      ensureSurfaceAnchors(pathObject);
       const pts = pathObject.points.map((point) => {
         const projected = point.surfaceAnchor && surfaceProject ? surfaceProject(point.surfaceAnchor) : null;
         const projectedIn = point.surfaceInAnchor && surfaceProject ? surfaceProject(point.surfaceInAnchor) : null;
@@ -1604,17 +1647,17 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       const hadTexture = !!g.basePaintTexture;
       g.basePaintData = snapshot;
       manager.updateSourcePaintTexture?.(g, 'base', { preview: true });
-      if (!hadTexture && g.basePaintTexture) manager.apply?.(g);
+      manager.apply?.(g);
     } else if (paintTarget === 'replace') {
       const hadTexture = !!g.replacePaintTexture;
       g.replacePaintData = snapshot;
       manager.updateSourcePaintTexture?.(g, 'replace', { preview: true });
-      if (!hadTexture && g.replacePaintTexture) manager.apply?.(g);
+      manager.apply?.(g);
     } else {
       const hadTexture = !!g.paintTexture;
       g.paintData = snapshot;
       manager.updatePaintTexture?.(g, { preview: true });
-      if (!hadTexture && g.paintTexture) manager.apply?.(g);
+      manager.apply?.(g);
     }
   }
   function updateSurfacePaintPreview(includeDraft = false) {
@@ -1734,6 +1777,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       symmetryDrag = axis; gesture = { kind: 'symmetry-axis', axis }; status.textContent = `Dragging ${axis.toUpperCase()} symmetry axis.`; return;
     }
     if (maskMode && !maskTargetLayer) { status.textContent = 'Add a texture-effect layer before drawing a mask.'; return; }
+    if (surfacePaintMode && !maskMode && g.paintVisible === false && ['brush','eraser','pen','rect','ellipse'].includes(tool)) manager.setPaintVisible?.(g, true);
     if (maskMode && (maskTargetLayer?._maskEditRevision ?? 0) !== maskTargetRevision) { status.textContent = 'The source mask changed. Close and reopen Draw Mask before editing it.'; return; }
     if (!maskMode && sourceIsLocked()) { status.textContent = 'The selected source texture is locked. Unlock it in the layer list first.'; return; }
     if (layer.locked) { status.textContent = 'This layer is locked. Unlock it in the layer list first.'; return; }
@@ -1897,7 +1941,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       const obj = layer.objects.find((x) => x.id === selectedId); if (!obj) return;
       const dx = (p.x - gesture.last.x) * (gesture.mirrorX ? -1 : 1);
       const dy = (p.y - gesture.last.y) * (gesture.mirrorY ? -1 : 1);
-      moveObject(obj, dx, dy); gesture.last = p; if (surfacePaintMode) updateSurfacePaintPreview(false); else if (maskMode) refreshMaskOutput(false); requestSurfaceEditorDraw();
+      moveObject(obj, dx, dy); if (surfacePaintMode) refreshSurfaceAnchors(obj); gesture.last = p; if (surfacePaintMode) updateSurfacePaintPreview(false); else if (maskMode) refreshMaskOutput(false); requestSurfaceEditorDraw();
     } else if (gesture.kind === 'point') {
       const obj = layer.objects.find((x) => x.id === selectedId); if (!obj) return;
       const pt = obj.points[gesture.handle.index], dx = p.x - gesture.last.x, dy = p.y - gesture.last.y;
@@ -1919,13 +1963,14 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
           pt[opposite === 'in' ? 'surfaceInAnchor' : 'surfaceOutAnchor'] = surfaceAnchorAtUv(nextAnchor, pt[opposite]);
         }
       }
+      if (surfacePaintMode) refreshSurfaceAnchors(obj);
       gesture.last = p; if (surfacePaintMode) updateSurfacePaintPreview(false); else if (maskMode) refreshMaskOutput(false); requestSurfaceEditorDraw();
     } else if (gesture.kind === 'resize') {
       const obj = layer.objects.find((x) => x.id === selectedId); if (!obj) return;
       const b = gesture.startBounds, g0 = gesture.grip;
       const nx = g0.sx < 0 ? p.x : b.x, ny = g0.sy < 0 ? p.y : b.y;
       const nw = Math.max(2, g0.sx < 0 ? b.x+b.w-p.x : p.x-b.x), nh = Math.max(2, g0.sy < 0 ? b.y+b.h-p.y : p.y-b.y);
-      const scaled = clone(gesture.original); scaleObject(scaled, b, { x:nx, y:ny, w:nw, h:nh }); Object.assign(obj, scaled); if (surfacePaintMode) updateSurfacePaintPreview(false); else if (maskMode) refreshMaskOutput(false); requestSurfaceEditorDraw();
+      const scaled = clone(gesture.original); scaleObject(scaled, b, { x:nx, y:ny, w:nw, h:nh }); Object.assign(obj, scaled); if (surfacePaintMode) refreshSurfaceAnchors(obj); if (surfacePaintMode) updateSurfacePaintPreview(false); else if (maskMode) refreshMaskOutput(false); requestSurfaceEditorDraw();
     }
   }
   function pointerUp() {
