@@ -322,7 +322,7 @@ export class SurfacePaintGPU {
   }
 
   add(sample, pressure = 1) {
-    if (!this.active || !sample?.world) return;
+    if (!this.active || (this.erase ? !sample?.world : !sample?.uv)) return;
     const previous = this.lastSample;
     const spacing = Math.max(1.5, Math.min(8, this.baseSize * 0.12));
     const sameSurfaceTriangle = this.erase && !!(
@@ -435,8 +435,8 @@ export class SurfacePaintGPU {
     }
     this.lastScreen = sample.screen || this.lastScreen;
     this.lastSample = {
-      world: { ...sample.world },
-      normal: { ...(sample.normal || { x: 0, y: 0, z: 1 }) },
+      world: sample.world ? { ...sample.world } : null,
+      normal: sample.normal ? { ...sample.normal } : null,
       screen: sample.screen ? { ...sample.screen } : null,
       pressure,
       uv: sample.uv ? { ...sample.uv } : null,
