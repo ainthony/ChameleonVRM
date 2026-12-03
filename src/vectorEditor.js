@@ -980,6 +980,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     canvas.style.cursor = tool === 'select' ? 'default' : tool === 'text' ? 'text' : tool === 'brush' || tool === 'eraser' ? 'none' : 'crosshair';
     status.textContent = `${tool[0].toUpperCase()}${tool.slice(1)} tool selected.`;
     draw();
+    if (surfacePaintMode) drawSurfaceOverlay();
   }
 
   function syncZoom() {
@@ -1547,7 +1548,12 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     ctx.save();
     ctx.lineCap = 'round'; ctx.lineJoin = 'round';
 
-    const pathObject = draft?.type === 'path' ? draft : activeLayer(data).objects.find((obj) => obj.id === selectedId && obj.type === 'path');
+    // The projected spline is an editing aid, not paint. Never draw it while
+    // the brush/eraser is active; otherwise it looks like an unwanted 3D stroke.
+    const showPathControls = tool === 'pen' || tool === 'select';
+    const pathObject = showPathControls
+      ? (draft?.type === 'path' ? draft : activeLayer(data).objects.find((obj) => obj.id === selectedId && obj.type === 'path'))
+      : null;
     if (pathObject?.points?.length) {
       ensureSurfaceAnchors(pathObject);
       const pts = pathObject.points.map((point) => {
