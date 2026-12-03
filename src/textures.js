@@ -661,6 +661,7 @@ export class TextureManager {
   /** Attach a transient GPU-painted UV overlay without touching the saved document. */
   setLivePaintTexture(g, texture, { erase = false } = {}) {
     if (!g) return;
+    const wasActive = !!g.livePaintTexture;
     g.livePaintTexture = texture ?? null;
     g.livePaintErase = !!erase;
     if (g.livePaintTexture) {
@@ -668,6 +669,14 @@ export class TextureManager {
       g.livePaintTexture.flipY = false;
     }
     this.apply(g);
+    // Force the live-paint shader variant to be installed the first time this
+    // transient texture is attached. This covers materials whose map was added
+    // after their first compilation (for example, colour-only VRM materials).
+    if (g.livePaintTexture && !wasActive) {
+      for (const material of g.materials) {
+        if (material?.userData?.fx) material.needsUpdate = true;
+      }
+    }
   }
   clearLivePaintTexture(g) {
     if (!g) return;
