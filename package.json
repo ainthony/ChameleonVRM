@@ -5,11 +5,10 @@
   "type": "module",
   "description": "Lightweight webcam VTuber viewer: VRM 0.x/1.0, flat unlit shading, blendshape eyes. Stack texture effects, recolour the whole model, save avatars in the browser.",
   "scripts": {
-    "prepare-assets": "node scripts/prepare-assets.mjs && node scripts/prepare-krita-brushes.mjs && node scripts/build-avatar-manifest.mjs && node scripts/build-prop-manifest.mjs",
+    "prepare-assets": "node scripts/prepare-assets.mjs && node scripts/build-avatar-manifest.mjs && node scripts/build-prop-manifest.mjs",
     "dev": "npm run prepare-assets && vite",
     "build": "npm run prepare-assets && vite build",
-    "preview": "vite preview",
-    "prepare-brushes": "node scripts/prepare-krita-brushes.mjs"
+    "preview": "vite preview"
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "0.10.35",

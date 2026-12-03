@@ -132,7 +132,7 @@ async function bakeTextures({ json, writer, textures, isVrm0, notes, options }) 
             hsl: colourOnly ? null : hsl,
             tint: colourOnly ? null : tint,
             max: maxSize,
-            layers: layers.map((l) => ({ image: l.layer.texture.image, mask: l.maskPaintTexture?.image ?? l.mask?.texture.image, invertMask: !!l.maskInverted, opacity: l.opacity })),
+            layers: layers.map((l) => ({ image: l.layer.texture.image, mask: l.maskPaintTexture?.image ?? l.mask?.texture.image, opacity: l.opacity })),
             paint: paintOn ? g.paintCanvas : null,
           })
         : bakeImage(base, hsl, maxSize, tint);

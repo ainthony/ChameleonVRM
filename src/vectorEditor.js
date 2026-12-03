@@ -1,6 +1,7 @@
-import { artworkSvg, copyPaintData, drawBrushPath, emptyPaintData, hasPaint, imageSize, normalizePaintData, renderArtwork, renderMaskBase } from './vectorPaint.js';
+import { artworkSvg, copyPaintData, emptyPaintData, hasPaint, imageSize, normalizePaintData, renderArtwork, renderMaskBase } from './vectorPaint.js';
 import { saveBlob, uvGuideCanvas } from './paintKit.js';
-import { addKritaBrushFiles, BUILTIN_BRUSHES, ensureStarterKritaBrushes, loadKritaBrushLibrary, removeKritaBrush } from './kritaBrushes.js';
+import { SurfacePaintEngine, createSurfaceAnchor, resolveSurfaceAnchor } from './surfacePaintEngine.js';
+import { BUILTIN_BRUSHES, loadBrushPreset } from './kritaBrushes.js';
 
 const h = (tag, props = {}, ...children) => {
   const el = document.createElement(tag);
@@ -29,9 +30,9 @@ function resizeDocument(data, width, height) {
         if (obj.type === 'path') {
           for (const point of obj.points ?? []) {
             point.x *= sx; point.y *= sy;
+            if (Number.isFinite(point.width)) point.width *= sw;
             for (const key of ['in', 'out']) if (point[key]) { point[key].x *= sx; point[key].y *= sy; }
           }
-          if (obj.brush) obj.brush.size = Math.max(1, Number(obj.brush.size || 18) * sw);
         } else {
           obj.x *= sx; obj.y *= sy;
           if (Number.isFinite(obj.w)) obj.w *= sx;
@@ -64,7 +65,7 @@ function objectPoints(obj) {
 function boundsOf(obj) {
   const points = objectPoints(obj);
   const xs = points.map((p) => p.x), ys = points.map((p) => p.y);
-  const pad = Math.max(6, Number(obj.strokeWidth || 0) / 2, obj.brush ? Number(obj.brush.size || 18) / 2 : 0);
+  const pad = Math.max(6, Number(obj.strokeWidth || 0) / 2);
   const x = Math.min(...xs) - pad, y = Math.min(...ys) - pad;
   return { x, y, w: Math.max(1, Math.max(...xs) - Math.min(...xs) + pad * 2), h: Math.max(1, Math.max(...ys) - Math.min(...ys) + pad * 2) };
 }
@@ -85,7 +86,6 @@ function scaleObject(obj, startBounds, nextBounds) {
       p.x = tx(p.x); p.y = ty(p.y);
       for (const k of ['in', 'out']) if (p[k]) { p[k].x = tx(p[k].x); p[k].y = ty(p[k].y); }
     }
-    if (obj.brush) obj.brush.size = Math.max(1, Number(obj.brush.size || 18) * Math.sqrt(Math.abs(sx * sy)));
   } else {
     obj.x = tx(obj.x); obj.y = ty(obj.y);
     if (obj.type === 'text') obj.fontSize = Math.max(6, (obj.fontSize || 48) * Math.sqrt(Math.abs(sx * sy)));
@@ -97,7 +97,7 @@ function pointIn(point, rect, padding = 0) {
 }
 
 /** UV editor for a single texture group. Artwork stays in UV/image pixel space and is saved per avatar. */
-export function openVectorEditor({ group, manager, toast = () => {}, previewCanvas = null, resizePreview = () => {}, texturesPanel = null, onClose = () => {}, onSwitchTexture = () => {}, getCameraState = () => false, onToggleCamera = async () => {}, onResetPosition = () => {}, onTPose = () => {}, getAnimationsPaused = () => false, onToggleAnimations = () => {}, startInMaskMode = false, maskTargetLayer: initialMaskTargetLayer = null }) {
+export function openVectorEditor({ group, manager, toast = () => {}, previewCanvas = null, resizePreview = () => {}, texturesPanel = null, paintContext = null, onClose = () => {}, onSwitchTexture = () => {}, getCameraState = () => false, onToggleCamera = async () => {}, onResetPosition = () => {}, onTPose = () => {}, startInMaskMode = false, maskTargetLayer: initialMaskTargetLayer = null }) {
   const g = group;
   // Texture Paint has three non-destructive document targets: the overlay, the
   // original/base image, and the replacement image. The two source images are
@@ -154,14 +154,8 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   let fillColor = '#ff5a9e';
   let strokeColor = '#ffffff';
   let brushColor = '#ffffff';
-  let maskGrayValue = 255;
   let strokeWidth = 10;
   let brushWidth = 18;
-  let brushOpacity = 1;
-  let brushLibrary = [...BUILTIN_BRUSHES];
-  let selectedBrushId = BUILTIN_BRUSHES[0].id;
-  let brushRuntime = clone(BUILTIN_BRUSHES[0].runtime);
-  let brushPathsEnabled = true;
   let opacity = 1;
   let fillEnabled = !!startInMaskMode;
   let strokeEnabled = true;
@@ -173,6 +167,10 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   maskCanvas.width = width; maskCanvas.height = height;
   let undoStack = [copyPaintData(data)];
   let undoIndex = 0;
+  const surfaceState = { enabled: false, tool: 'brush', addPoint: false, selectedNode: -1, cursor: null, brush: { ...BUILTIN_BRUSHES[0] } };
+  let surfaceEngine = null;
+  let surfaceVectorDrag = null;
+  let surfaceOverlayRaf = 0;
 
   const overlay = h('div', { class: 've-backdrop' });
   const windowEl = h('section', { class: 've-window', role: 'dialog', 'aria-modal': 'true', 'aria-label': `Texture Paint editor: ${g.label}` });
@@ -196,15 +194,23 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       activeLayer(data).objects.push(pendingPath);
       draft = null;
     }
+    // If the editor closes mid-stroke or while dragging a surface point, commit
+    // the last valid state instead of having dispose() cancel the active gesture.
+    if (surfaceEngine?.active) surfaceEngine.end();
+    if (surfaceVectorDrag) { surfaceVectorDrag = null; commit(); }
     if (maskMode) {
       maskPaintData = copyPaintData(data);
       refreshMaskOutput(true);
     } else persistCurrentTarget(true);
+    surfaceEngine?.dispose();
+    surfaceEngine = null;
+    if (surfaceOverlayRaf) cancelAnimationFrame(surfaceOverlayRaf);
+    if (surfaceInput) surfaceInput.style.pointerEvents = 'none';
+    manager.setLivePaintTexture?.(g, null, false);
     manager.setPaintPreviewTarget?.(g, 'auto');
     window.removeEventListener('keydown', onKeyDown, true);
     window.removeEventListener('vector-paint-image-ready', onVectorImageReady);
     window.removeEventListener('chameleon-camera-state', syncCameraControls);
-    window.removeEventListener('chameleon-animation-state', syncAnimationControls);
     texturesPanel?.removeEventListener('click', onTexturePanelClose);
     if (previewCanvas && originalCanvasParent) {
       previewCanvas.classList.remove('ve-in-preview');
@@ -242,6 +248,11 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   const undoBtn = h('button', { type: 'button', title: 'Undo (Ctrl+Z)', disabled: true }, '↶');
   const addImageQuickBtn = h('button', { type: 'button', class: 've-quick-action', title: 'Import an image as an editable layer' }, '+ Image');
   const finishPathBtn = h('button', { type: 'button', class: 've-quick-action', title: 'Finish the current Bézier path (Enter)', disabled: true }, 'Finish Path');
+  const surfaceModeBtn = h('button', { type: 'button', class: 've-quick-action ve-surface-toggle', 'aria-pressed': 'false', title: 'Enable direct GPU painting on the 3D model' }, '3D Paint: Off');
+  const surfaceVectorBtn = h('button', { type: 'button', class: 've-quick-action', 'aria-pressed': 'false', title: 'Create editable vector points directly on the model surface' }, 'Surface Vector');
+  const surfaceEraserBtn = h('button', { type: 'button', class: 've-quick-action', 'aria-pressed': 'false', title: 'Erase committed Texture Paint overlay on the 3D model' }, '3D Eraser');
+  const surfaceAddPointBtn = h('button', { type: 'button', class: 've-quick-action', 'aria-pressed': 'false', disabled: true, title: 'Append points to the selected surface vector' }, 'Add Point');
+  const surfaceSmoothBtn = h('button', { type: 'button', class: 've-quick-action', disabled: true, title: 'Toggle the selected point between sharp and smooth curved handles' }, 'Make Curved');
   const redoBtn = h('button', { type: 'button', title: 'Redo (Ctrl+Y)', disabled: true }, '↷');
   const mirrorXBox = h('input', { type: 'checkbox', checked: false, 'aria-label': 'Mirror left and right' });
   const mirrorYBox = h('input', { type: 'checkbox', checked: false, 'aria-label': 'Mirror top and bottom' });
@@ -260,7 +271,6 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   zoomRange.addEventListener('input', () => setZoom(Number(zoomRange.value) / 100));
   const zoomValue = h('span', { class: 've-zoom-value' }, `${Math.round(zoom * 100)}%`);
   const cameraToggleBtn = h('button', { type: 'button', class: 've-camera-toggle', 'aria-pressed': String(!!getCameraState()) }, getCameraState() ? 'Camera: On' : 'Camera: Off');
-  const animationToggleBtn = h('button', { type: 'button', class: 've-animation-toggle', 'aria-pressed': String(!!getAnimationsPaused()) }, getAnimationsPaused() ? 'Resume Animations' : 'Pause Animations');
   const resetPositionBtn = h('button', { type: 'button', class: 've-reset-position', title: 'Stop tracking and restore the avatar to its original resting pose and view' }, 'Reset Position');
   const tPoseBtn = h('button', { type: 'button', class: 've-tpose', title: 'Stop tracking and pose the avatar in a T-pose' }, 'T-Pose');
   tPoseBtn.addEventListener('click', () => { onTPose(); syncCameraControls(); status.textContent = 'T-pose applied. Camera tracking is off.'; });
@@ -271,23 +281,6 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     cameraToggleBtn.setAttribute('aria-pressed', String(on));
     cameraToggleBtn.title = on ? 'Turn camera tracking off and freeze the current avatar pose' : 'Turn camera tracking on';
   }
-  function syncAnimationControls(event) {
-    const paused = typeof event?.detail?.paused === 'boolean' ? event.detail.paused : !!getAnimationsPaused();
-    animationToggleBtn.textContent = paused ? 'Resume Animations' : 'Pause Animations';
-    animationToggleBtn.classList.toggle('is-active', paused);
-    animationToggleBtn.setAttribute('aria-pressed', String(paused));
-    animationToggleBtn.title = paused ? 'Resume animated textures and props' : 'Pause animated textures and props at their current frame';
-  }
-  animationToggleBtn.addEventListener('click', () => {
-    const nextPaused = !getAnimationsPaused();
-    try {
-      onToggleAnimations(nextPaused);
-      syncAnimationControls();
-    } catch (err) {
-      console.error('[texture paint] animation toggle failed:', err);
-      toast(`Animation control failed: ${err.message || err}`, 6000);
-    }
-  });
   cameraToggleBtn.addEventListener('click', async () => {
     const next = !getCameraState();
     cameraToggleBtn.disabled = true;
@@ -307,12 +300,10 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     status.textContent = 'Avatar reset to its original resting pose and view. Camera is off.';
   });
   window.addEventListener('chameleon-camera-state', syncCameraControls);
-  window.addEventListener('chameleon-animation-state', syncAnimationControls);
-  syncAnimationControls();
-  const header = h('header', { class: 've-header' }, title, h('div', { class: 've-header-actions' }, animationToggleBtn, cameraToggleBtn, tPoseBtn, resetPositionBtn, h('button', { type: 'button', class: 've-close', 'aria-label': 'Close editor', onclick: close }, '×')));
+  const header = h('header', { class: 've-header' }, title, h('div', { class: 've-header-actions' }, cameraToggleBtn, tPoseBtn, resetPositionBtn, h('button', { type: 'button', class: 've-close', 'aria-label': 'Close editor', onclick: close }, '×')));
   const toolbar = h('div', { class: 've-toolbar' }, toolBar,
     h('span', { class: 've-toolbar-sep' }),
-    undoBtn, redoBtn, maskBtn, addImageQuickBtn, finishPathBtn,
+    undoBtn, redoBtn, maskBtn, addImageQuickBtn, finishPathBtn, surfaceModeBtn, surfaceVectorBtn,
     h('label', { class: 've-toggle' }, mirrorXBox, 'Mirror X'),
     h('label', { class: 've-toggle' }, mirrorYBox, 'Mirror Y'),
     h('label', { class: 've-zoom' }, 'Zoom', zoomRange, zoomValue));
@@ -327,78 +318,11 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   const status = h('div', { class: 've-status' }, 'Texture and mask layers stay editable when Texture Paint closes; only live material previews are rasterized.');
   const texturesDock = h('aside', { class: 've-textures-dock', 'aria-label': 'Texture selection panel' });
   const modelCanvasWrap = h('div', { class: 've-model-canvas-wrap' });
+  const surfaceInput = h('canvas', { class: 've-surface-input', 'aria-label': 'Direct 3D painting input' });
+  surfaceInput.style.pointerEvents = 'none';
   const modelPanel = h('section', { class: 've-model-panel' }, h('div', { class: 've-model-head' }, h('strong', {}, 'LIVE 3D MODEL'), h('span', {}, 'Updates as you draw')), modelCanvasWrap);
-  const splitHandle = h('div', {
-    class: 've-model-splitter', role: 'separator', tabindex: '0',
-    'aria-label': 'Resize the 3D model and drawing canvas panels',
-    'aria-orientation': 'vertical', 'aria-valuemin': '220', 'aria-valuemax': '900',
-    'aria-valuenow': '360', title: 'Drag to resize the 3D model and drawing canvas. Double-click to reset.'
-  }, h('span', {}, '⋮'));
-  if (previewCanvas) { previewCanvas.classList.add('ve-in-preview'); modelCanvasWrap.append(previewCanvas); document.body.classList.add('ve-split-mode'); }
-  else { modelPanel.hidden = true; splitHandle.hidden = true; }
-
-  // Resizable boundary between the live 3D preview and UV drawing canvas.
-  // Desktop uses horizontal dragging (X); the narrow-screen stacked layout uses Y.
-  let splitDrag = null;
-  const isStackedSplit = () => window.matchMedia('(max-width: 560px)').matches;
-  const applySplitSize = (size, stacked = isStackedSplit()) => {
-    const mainRect = main.getBoundingClientRect();
-    const dockWidth = texturesDock.hidden ? 0 : texturesDock.getBoundingClientRect().width;
-    const sideWidth = propsPanel.getBoundingClientRect().width || 250;
-    const minModel = stacked ? 110 : 220;
-    const minStage = stacked ? 170 : 280;
-    const available = stacked ? mainRect.height : mainRect.width - dockWidth - sideWidth - splitHandle.offsetWidth;
-    const maxModel = Math.max(minModel, available - minStage - 8);
-    const next = Math.round(Math.max(minModel, Math.min(maxModel, size)));
-    modelPanel.style.flex = `0 0 ${next}px`;
-    modelPanel.style.width = stacked ? '100%' : `${next}px`;
-    modelPanel.style.height = stacked ? `${next}px` : '';
-    splitHandle.setAttribute('aria-valuenow', String(next));
-    splitHandle.setAttribute('aria-valuemax', String(Math.round(maxModel)));
-    return next;
-  };
-  splitHandle.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    const stacked = isStackedSplit();
-    const rect = modelPanel.getBoundingClientRect();
-    splitDrag = { pointerId: event.pointerId, stacked, start: stacked ? event.clientY : event.clientX, size: stacked ? rect.height : rect.width };
-    splitHandle.setPointerCapture?.(event.pointerId);
-    splitHandle.classList.add('is-dragging');
-    document.body.classList.add('ve-resizing-split');
-  });
-  splitHandle.addEventListener('pointermove', (event) => {
-    if (!splitDrag || event.pointerId !== splitDrag.pointerId) return;
-    const coordinate = splitDrag.stacked ? event.clientY : event.clientX;
-    applySplitSize(splitDrag.size + coordinate - splitDrag.start, splitDrag.stacked);
-    requestAnimationFrame(resizePreview);
-  });
-  const endSplitDrag = (event) => {
-    if (!splitDrag || (event && event.pointerId !== splitDrag.pointerId)) return;
-    splitDrag = null;
-    splitHandle.classList.remove('is-dragging');
-    document.body.classList.remove('ve-resizing-split');
-    resizePreview();
-  };
-  splitHandle.addEventListener('pointerup', endSplitDrag);
-  splitHandle.addEventListener('pointercancel', endSplitDrag);
-  splitHandle.addEventListener('lostpointercapture', endSplitDrag);
-  splitHandle.addEventListener('dblclick', () => {
-    modelPanel.style.flex = '';
-    modelPanel.style.width = '';
-    modelPanel.style.height = '';
-    splitHandle.setAttribute('aria-valuenow', isStackedSplit() ? '180' : '360');
-    requestAnimationFrame(resizePreview);
-  });
-  splitHandle.addEventListener('keydown', (event) => {
-    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
-    event.preventDefault();
-    const stacked = isStackedSplit();
-    const rect = modelPanel.getBoundingClientRect();
-    const delta = (event.key === 'ArrowLeft' || event.key === 'ArrowUp') ? -20 : 20;
-    applySplitSize((stacked ? rect.height : rect.width) + delta, stacked);
-    resizePreview();
-  });
+  if (previewCanvas) { previewCanvas.classList.add('ve-in-preview'); modelCanvasWrap.append(previewCanvas); modelCanvasWrap.append(surfaceInput); document.body.classList.add('ve-split-mode'); }
+  else modelPanel.hidden = true;
 
   let texturesPanelVisible = !!texturesPanel && !texturesPanel.hidden;
   if (texturesPanelVisible) {
@@ -457,49 +381,13 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   const strokeInput = colorInput(strokeColor, 'Stroke colour', (v) => { strokeColor = v; updateSelected({ stroke: strokeEnabled ? v : 'transparent' }); });
   const widthInput = h('input', { type: 'range', min: '1', max: '160', value: String(strokeWidth), 'aria-label': 'Vector stroke width' });
   const widthNumber = h('input', { type: 'number', min: '1', max: '160', step: '1', value: String(strokeWidth), class: 've-number ve-width-number', 'aria-label': 'Vector stroke width value' });
-  const brushInput = h('input', { type: 'range', min: '1', max: '512', value: String(brushWidth), 'aria-label': 'Brush size' });
-  const brushHardnessInput = h('input', { type: 'range', min: '0', max: '100', value: String(Math.round((brushRuntime.hardness ?? 1) * 100)), 'aria-label': 'Brush hardness' });
-  const brushFlowInput = h('input', { type: 'range', min: '1', max: '100', value: String(Math.round((brushRuntime.flow ?? 1) * 100)), 'aria-label': 'Brush flow' });
-  const brushSpacingInput = h('input', { type: 'range', min: '3', max: '200', value: String(Math.round((brushRuntime.spacing ?? 0.12) * 100)), 'aria-label': 'Brush spacing' });
-  const brushOpacityInput = h('input', { type: 'range', min: '1', max: '100', value: '100', 'aria-label': 'Brush opacity' });
-  const pressureSizeCheck = h('input', { type: 'checkbox', checked: true, 'aria-label': 'Use pen pressure for brush size' });
-  const pressureOpacityCheck = h('input', { type: 'checkbox', checked: false, 'aria-label': 'Use pen pressure for brush opacity' });
-  const brushPresetSelect = h('select', { class: 've-brush-preset', 'aria-label': 'Brush preset' });
-  const brushPreview = h('img', { class: 've-brush-preview', alt: 'Selected brush preset preview', hidden: true });
-  const brushImportBtn = h('button', { type: 'button', class: 've-brush-import' }, 'Import Other Krita Resources');
-  const brushRemoveBtn = h('button', { type: 'button', class: 've-brush-remove', disabled: true }, 'Remove Imported Brush');
-  const brushFileInput = h('input', { type: 'file', accept: '.zip,.bundle,.kpp,.myb,.gbr,.gih,.png,image/png', multiple: true, hidden: true, 'aria-label': 'Choose Krita brush presets' });
-  const brushStatus = h('p', { class: 've-help ve-brush-status' }, 'Loading the bundled Krita starter brushes…');
-  const brushColorPicker = colorInput(brushColor, 'Brush colour', (v) => {
-    brushColor = v;
-    if (updateSelectedBrushPathFromControls()) commit({ history: false });
-    draw();
-  });
-  brushColorPicker.addEventListener('change', () => recordPropertyEdit());
-  const brushColorField = h('label', { class: 've-field' }, 'Brush colour', brushColorPicker);
-  const brushPathCheck = h('input', { type: 'checkbox', checked: brushPathsEnabled, 'aria-label': 'Use selected Krita brush on Pen paths' });
-  brushPathCheck.addEventListener('change', () => {
-    brushPathsEnabled = brushPathCheck.checked;
-    const obj = selectedBrushPath();
-    if (obj) {
-      if (brushPathsEnabled) updateSelectedBrushPathFromControls(true);
-      else { delete obj.brush; delete obj.brushPresetId; delete obj.brushColor; delete obj.brushOpacity; }
-      commit();
-    } else if (draft?.type === 'path') {
-      if (brushPathsEnabled) Object.assign(draft, currentBrushPathProperties());
-      else { delete draft.brush; delete draft.brushPresetId; delete draft.brushColor; delete draft.brushOpacity; }
-      draw();
-    }
-  });
-  const maskGrayInput = h('input', { type: 'range', min: '0', max: '255', value: String(maskGrayValue), 'aria-label': 'Mask grayscale value' });
-  const maskGrayPreview = h('span', { class: 've-mask-gray-preview', style: { background: `rgb(${maskGrayValue}, ${maskGrayValue}, ${maskGrayValue})` } });
-  const maskGrayField = h('label', { class: 've-field ve-mask-gray-field', hidden: true }, 'Mask value · black hides / white reveals', h('div', { class: 've-mask-gray-row' }, maskGrayInput, maskGrayPreview));
+  const brushInput = h('input', { type: 'range', min: '1', max: '160', value: String(brushWidth), 'aria-label': 'Brush size' });
   const opacityInput = h('input', { type: 'range', min: '1', max: '100', value: '100', 'aria-label': 'Object opacity' });
   const fillCheck = h('input', { type: 'checkbox', checked: fillEnabled });
   const strokeCheck = h('input', { type: 'checkbox', checked: strokeEnabled });
   if (maskMode) { fillEnabled = true; fillCheck.checked = true; }
-  fillCheck.addEventListener('change', () => { fillEnabled = fillCheck.checked; updateSelected({ fill: fillEnabled ? (maskMode ? maskColorCss() : fillColor) : 'transparent' }); });
-  strokeCheck.addEventListener('change', () => { strokeEnabled = strokeCheck.checked; updateSelected({ stroke: strokeEnabled ? (maskMode ? maskColorCss() : strokeColor) : 'transparent' }); });
+  fillCheck.addEventListener('change', () => { fillEnabled = fillCheck.checked; updateSelected({ fill: fillEnabled ? fillColor : 'transparent' }); });
+  strokeCheck.addEventListener('change', () => { strokeEnabled = strokeCheck.checked; updateSelected({ stroke: strokeEnabled ? strokeColor : 'transparent' }); });
   const liveWidth = (value) => {
     strokeWidth = clamp(Number(value) || 1, 1, 160);
     widthInput.value = String(strokeWidth); widthNumber.value = String(strokeWidth);
@@ -512,40 +400,86 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   widthInput.addEventListener('change', recordPropertyEdit);
   widthNumber.addEventListener('input', () => { if (widthNumber.value !== '') liveWidth(widthNumber.value); });
   widthNumber.addEventListener('change', recordPropertyEdit);
-  const syncBrushPathLive = () => {
-    const updatedSelected = updateSelectedBrushPathFromControls();
-    if (draft?.type === 'path' && draft.brush) Object.assign(draft, currentBrushPathProperties());
-    if (updatedSelected) commit({ history: false });
-    draw();
-  };
-  const finalizeBrushPathEdit = () => recordPropertyEdit();
-  brushInput.addEventListener('input', () => { brushWidth = Number(brushInput.value); brushRuntime.size = brushWidth; syncBrushPathLive(); });
-  brushInput.addEventListener('change', finalizeBrushPathEdit);
-  brushHardnessInput.addEventListener('input', () => { brushRuntime.hardness = Number(brushHardnessInput.value) / 100; syncBrushPathLive(); });
-  brushHardnessInput.addEventListener('change', finalizeBrushPathEdit);
-  brushFlowInput.addEventListener('input', () => { brushRuntime.flow = Number(brushFlowInput.value) / 100; syncBrushPathLive(); });
-  brushFlowInput.addEventListener('change', finalizeBrushPathEdit);
-  brushSpacingInput.addEventListener('input', () => { brushRuntime.spacing = Number(brushSpacingInput.value) / 100; syncBrushPathLive(); });
-  brushSpacingInput.addEventListener('change', finalizeBrushPathEdit);
-  brushOpacityInput.addEventListener('input', () => { brushOpacity = Number(brushOpacityInput.value) / 100; syncBrushPathLive(); });
-  brushOpacityInput.addEventListener('change', finalizeBrushPathEdit);
-  pressureSizeCheck.addEventListener('change', () => { brushRuntime.pressureSize = pressureSizeCheck.checked; syncBrushPathLive(); finalizeBrushPathEdit(); });
-  pressureOpacityCheck.addEventListener('change', () => { brushRuntime.pressureOpacity = pressureOpacityCheck.checked; syncBrushPathLive(); finalizeBrushPathEdit(); });
-  maskGrayInput.addEventListener('input', () => {
-    maskGrayValue = Number(maskGrayInput.value);
-    const channel = maskGrayValue.toString(16).padStart(2, '0');
-    brushColor = `#${channel}${channel}${channel}`;
-    maskGrayPreview.style.background = `rgb(${maskGrayValue}, ${maskGrayValue}, ${maskGrayValue})`;
-    syncBrushPathLive();
-  });
-  maskGrayInput.addEventListener('change', finalizeBrushPathEdit);
+  brushInput.addEventListener('input', () => { brushWidth = Number(brushInput.value); draw(); });
   opacityInput.addEventListener('input', () => { opacity = Number(opacityInput.value) / 100; updateSelected({ opacity }, { history: false }); });
   opacityInput.addEventListener('change', () => recordPropertyEdit());
   const rotateInput = h('input', { type: 'number', min: '-180', max: '180', step: '1', value: '0', class: 've-number', 'aria-label': 'Rotation in degrees' });
   rotateInput.addEventListener('change', () => updateSelected({ rotation: clamp(Number(rotateInput.value) || 0, -180, 180) }));
   const deleteObjectBtn = h('button', { type: 'button', class: 've-danger' }, 'Delete selected');
   deleteObjectBtn.addEventListener('click', deleteSelected);
+  const surfaceBrushPreset = h('select', { class: 've-surface-preset', 'aria-label': '3D brush preset' }, ...BUILTIN_BRUSHES.map((brush) => h('option', { value: brush.id }, brush.name)));
+  const importBrushBtn = h('button', { type: 'button' }, 'Import Krita brush / tip');
+  const brushPresetFile = h('input', { type: 'file', accept: '.kpp,.myb,.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp,application/json', hidden: true, 'aria-label': 'Import Krita or MyPaint brush preset' });
+  const surfaceColorInput = colorInput(surfaceState.brush.color, '3D brush colour', (v) => { surfaceState.brush.color = v; });
+  const surfaceSizeInput = h('input', { type: 'range', min: '1', max: '256', step: '1', value: String(surfaceState.brush.size), 'aria-label': '3D brush diameter' });
+  const surfaceHardnessInput = h('input', { type: 'range', min: '0', max: '100', step: '1', value: String(surfaceState.brush.hardness * 100), 'aria-label': '3D brush hardness' });
+  const surfaceOpacityInput = h('input', { type: 'range', min: '1', max: '100', step: '1', value: String(surfaceState.brush.opacity * 100), 'aria-label': '3D brush opacity' });
+  const surfaceNodeSizeInput = h('input', { type: 'range', min: '1', max: '256', step: '1', value: '18', disabled: true, 'aria-label': 'Selected vector point width' });
+  const surfaceNodeModeBtn = h('button', { type: 'button', disabled: true }, 'Point: Sharp');
+  surfaceBrushPreset.addEventListener('change', () => {
+    const selected = BUILTIN_BRUSHES.find((item) => item.id === surfaceBrushPreset.value);
+    if (selected) { surfaceState.brush = { ...selected }; syncSurfaceBrushControls(); }
+  });
+  importBrushBtn.addEventListener('click', () => brushPresetFile.click());
+  brushPresetFile.addEventListener('change', async () => {
+    const file = brushPresetFile.files?.[0]; if (!file) return;
+    try {
+      const preset = await loadBrushPreset(file);
+      surfaceState.brush = preset;
+      const option = h('option', { value: preset.id }, `${preset.name} · ${preset.sourceEngine || 'Imported'}`);
+      surfaceBrushPreset.append(option); surfaceBrushPreset.value = preset.id;
+      syncSurfaceBrushControls();
+      await surfaceEngine?.setBrushTip?.(preset.tipDataUrl || null, preset.tipMode || 0);
+      status.textContent = `Loaded ${preset.name}. ${preset.sourceEngine || 'GPU'} settings were mapped to the live 3D brush.${preset.approximation ? ` ${preset.approximation}` : ''}`;
+    } catch (err) { toast(err.message || 'Could not import brush preset.', 8000); }
+    brushPresetFile.value = '';
+  });
+  surfaceSizeInput.addEventListener('input', () => { surfaceState.brush.size = Number(surfaceSizeInput.value); });
+  surfaceHardnessInput.addEventListener('input', () => { surfaceState.brush.hardness = Number(surfaceHardnessInput.value) / 100; });
+  surfaceOpacityInput.addEventListener('input', () => { surfaceState.brush.opacity = Number(surfaceOpacityInput.value) / 100; });
+  surfaceColorInput.addEventListener('change', () => { surfaceState.brush.color = surfaceColorInput.value; });
+  surfaceNodeSizeInput.addEventListener('input', () => {
+    const obj = activeLayer(data).objects.find((item) => item.id === selectedId && item.surfaceVector);
+    const point = obj?.points?.[surfaceState.selectedNode];
+    if (point) { point.width = Number(surfaceNodeSizeInput.value); draw(); renderSurfaceOverlay(); }
+  });
+  surfaceNodeSizeInput.addEventListener('change', () => { if (activeLayer(data).objects.some((item) => item.id === selectedId && item.surfaceVector)) commit(); });
+  surfaceNodeModeBtn.addEventListener('click', () => toggleSurfacePointCurve());
+  surfaceAddPointBtn.addEventListener('click', () => {
+    const obj = activeLayer(data).objects.find((item) => item.id === selectedId && item.surfaceVector);
+    if (!obj) { status.textContent = 'Select a surface vector first.'; return; }
+    surfaceState.addPoint = !surfaceState.addPoint;
+    surfaceAddPointBtn.classList.toggle('is-active', surfaceState.addPoint);
+    surfaceAddPointBtn.setAttribute('aria-pressed', String(surfaceState.addPoint));
+    surfaceAddPointBtn.textContent = surfaceState.addPoint ? 'Finish Adding' : 'Add Point';
+    status.textContent = surfaceState.addPoint ? 'Click the model to append points to the selected vector.' : 'Point insertion finished.';
+  });
+  function syncSurfaceBrushControls() {
+    surfaceSizeInput.value = String(surfaceState.brush.size);
+    surfaceHardnessInput.value = String(Math.round(surfaceState.brush.hardness * 100));
+    surfaceOpacityInput.value = String(Math.round(surfaceState.brush.opacity * 100));
+    surfaceColorInput.value = surfaceState.brush.color || '#ff4d9d';
+    surfaceEngine?.setBrushTip?.(surfaceState.brush.tipDataUrl || null, surfaceState.brush.tipMode || 0).catch((error) => toast(error.message || 'Could not load brush tip.', 8000));
+  }
+  function toggleSurfacePointCurve() {
+    const obj = activeLayer(data).objects.find((item) => item.id === selectedId && item.surfaceVector);
+    const point = obj?.points?.[surfaceState.selectedNode];
+    if (!point) return;
+    const smooth = point.curveMode !== 'smooth';
+    point.curveMode = smooth ? 'smooth' : 'sharp';
+    if (smooth && obj.points.length > 1) {
+      const prev = obj.points[Math.max(0, surfaceState.selectedNode - 1)];
+      const next = obj.points[Math.min(obj.points.length - 1, surfaceState.selectedNode + 1)];
+      const dx = (next.x - prev.x) / 6, dy = (next.y - prev.y) / 6;
+      point.in = { x: point.x - dx, y: point.y - dy };
+      point.out = { x: point.x + dx, y: point.y + dy };
+    } else { point.in = { x: point.x, y: point.y }; point.out = { x: point.x, y: point.y }; }
+    surfaceSmoothBtn.textContent = smooth ? 'Make Sharp' : 'Make Curved';
+    surfaceNodeModeBtn.textContent = smooth ? 'Point: Curved' : 'Point: Sharp';
+    commit(); renderSurfaceOverlay();
+  }
   const propsPanel = h('aside', { class: 've-side' },
+    h('section', { class: 've-panel-group ve-surface-panel' }, h('h3', {}, '3D Surface Paint'), surfaceModeBtn, surfaceVectorBtn, surfaceEraserBtn, surfaceAddPointBtn, surfaceSmoothBtn, h('label', { class: 've-field' }, 'Brush preset', surfaceBrushPreset), importBrushBtn, brushPresetFile, h('label', { class: 've-field' }, 'Brush colour', surfaceColorInput), h('label', { class: 've-field' }, 'Brush diameter', surfaceSizeInput), h('label', { class: 've-field' }, 'Hardness', surfaceHardnessInput), h('label', { class: 've-field' }, 'Opacity', surfaceOpacityInput), h('label', { class: 've-field' }, 'Selected point width', surfaceNodeSizeInput), surfaceNodeModeBtn, h('p', { class: 've-help' }, 'GPU dabs are batched into a WebGL render target. Krita MyPaint, Paintbrush and Airbrush presets are translated to GPU approximations; PNG/JPEG/WebP brush tips can be imported. Full Krita paintop execution, MyPaint sensor curves, smudge, clone, filter and spray are not yet implemented.')),
     h('section', { class: 've-panel-group' }, h('h3', {}, 'Layers'), h('div', { class: 've-layer-actions' }, addLayerBtn, addImageLayerBtn, removeLayerBtn, moveLayerUpBtn, moveLayerDownBtn), imageLayerInput, layersList, h('label', { class: 've-field' }, 'Layer name', layerNameInput)),
     h('section', { class: 've-panel-group' }, h('h3', {}, 'Vector style'),
       h('label', { class: 've-check' }, fillCheck, 'Fill'), fillInput,
@@ -554,152 +488,278 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       h('label', { class: 've-field' }, 'Opacity', opacityInput),
       h('label', { class: 've-field' }, 'Rotation', rotateInput),
       deleteObjectBtn),
-    h('section', { class: 've-panel-group ve-brush-panel' }, h('h3', {}, 'Brush library · Krita'),
-      brushPresetSelect, brushPreview, brushStatus, brushImportBtn, brushFileInput, brushRemoveBtn,
-      brushColorField, maskGrayField,
-      h('label', { class: 've-field' }, 'Size', brushInput),
-      h('label', { class: 've-field' }, 'Hardness', brushHardnessInput),
-      h('label', { class: 've-field' }, 'Flow', brushFlowInput),
-      h('label', { class: 've-field' }, 'Opacity', brushOpacityInput),
-      h('label', { class: 've-field' }, 'Spacing', brushSpacingInput),
-      h('label', { class: 've-check ve-brush-path-toggle' }, brushPathCheck, 'Use selected Krita brush on Pen paths'),
-      h('p', { class: 've-help' }, 'Brush paths keep their editable Bézier anchors. Select a brush path and adjust the brush sliders to restyle it at any time; no brush dabs are baked into the vector document.'),
-      h('label', { class: 've-check' }, pressureSizeCheck, 'Pen pressure · size'),
-      h('label', { class: 've-check' }, pressureOpacityCheck, 'Pen pressure · opacity'),
-      h('p', { class: 've-help' }, 'Original Krita .kpp files are retained. Pixel Brush auto tips and bitmap tips are rendered in-browser; GIH tips support constant, incremental, random, pressure and direction selection. Other Krita engines are listed but remain unavailable until their renderer is implemented. Tablet pen pressure, tilt, twist and coalesced samples are read through Pointer Events.')) ,
+    h('section', { class: 've-panel-group' }, h('h3', {}, 'Brush'),
+      h('label', { class: 've-field' }, 'Brush colour', colorInput(brushColor, 'Brush colour', (v) => { brushColor = v; })),
+      h('label', { class: 've-field' }, 'Brush size', brushInput),
+      h('p', { class: 've-help' }, 'Brush and eraser show a live size outline on the canvas.')) ,
     h('section', { class: 've-panel-group' }, h('h3', {}, 'Mask paint'),
       h('label', { class: 've-field' }, 'Effect layer', h('select', { class: 've-mask-target', 'aria-label': 'Effect layer to mask' })),
       h('p', { class: 've-help' }, 'Add Mask supplies the starting grayscale image. Draw Mask adds editable layers over it: white reveals the effect, black hides it. Image layers use alpha as a stencil. The imported source mask is preserved separately.'),
       h('button', { type: 'button', class: 've-danger ve-clear-mask-art', disabled: !maskMode }, 'Clear mask artwork · Restore source mask')));
 
-  function updateBrushControls() {
-    brushPresetSelect.replaceChildren(...brushLibrary.map((preset) => {
-      const supported = preset.runtime?.supported !== false;
-      const partial = preset.runtime?.compatibility === 'partial';
-      const label = `${preset.name} · ${preset.format}${preset.sourcePack ? ' · starter' : ''}${!supported ? ' · unsupported engine' : partial ? ' · partial compatibility' : ''}`;
-      const option = h('option', { value: preset.id, disabled: !supported, title: preset.runtime?.unsupportedReason || preset.runtime?.compatibilityWarnings?.join(' ') || '' }, label);
-      return option;
-    }));
-    if (!brushLibrary.some((preset) => preset.id === selectedBrushId && preset.runtime?.supported !== false)) selectedBrushId = BUILTIN_BRUSHES[0].id;
-    brushPresetSelect.value = selectedBrushId;
-    const chosen = brushLibrary.find((preset) => preset.id === selectedBrushId) || BUILTIN_BRUSHES[0];
-    brushRemoveBtn.disabled = chosen.format === 'Built-in';
-    const previewSrc = chosen.previewDataUrl || chosen.runtime?.tipDataUrl || chosen.runtime?.tipFrames?.[0] || '';
-    brushPreview.hidden = !previewSrc;
-    if (previewSrc) brushPreview.src = previewSrc;
-    else brushPreview.removeAttribute('src');
-    brushStatus.textContent = chosen.runtime?.supported === false
-      ? chosen.runtime.unsupportedReason || `The ${chosen.engineId} engine is not available in this browser renderer.`
-      : `${chosen.format} · ${chosen.runtime?.engineId || 'Pixel Brush'}${chosen.sourceAuthor ? ` · ${chosen.sourceAuthor} · ${chosen.sourceLicense}` : ''}${chosen.runtime?.compatibilityWarnings?.length ? ` · Partial: ${chosen.runtime.compatibilityWarnings.join(' ')}` : ''}`;
-  }
-  function selectBrushPreset(preset) {
-    if (!preset || preset.runtime?.supported === false) return;
-    // Brush size is a user-level working preference, not a preset-switch side effect.
-    // Keep the current size when changing tips/presets; the selected preset still
-    // supplies its own hardness, flow, spacing, opacity, dynamics and tip data.
-    const preservedBrushWidth = clamp(Number(brushWidth) || 18, 1, 512, 18);
-    selectedBrushId = preset.id;
-    brushRuntime = clone(preset.runtime);
-    brushWidth = preservedBrushWidth;
-    brushRuntime.size = brushWidth;
-    brushHardnessInput.value = String(Math.round((brushRuntime.hardness ?? 1) * 100));
-    brushFlowInput.value = String(Math.round((brushRuntime.flow ?? 1) * 100));
-    brushSpacingInput.value = String(Math.round((brushRuntime.spacing ?? 0.12) * 100));
-    brushOpacityInput.value = String(Math.round((brushRuntime.opacity ?? 1) * 100));
-    brushOpacity = Number(brushRuntime.opacity ?? 1);
-    pressureSizeCheck.checked = brushRuntime.pressureSize !== false;
-    pressureOpacityCheck.checked = !!brushRuntime.pressureOpacity;
-    brushInput.value = String(brushWidth);
-    updateBrushControls();
-    if (updateSelectedBrushPathFromControls()) recordPropertyEdit();
-    if (draft?.type === 'path' && draft.brush) Object.assign(draft, currentBrushPathProperties());
-    draw();
-  }
-  brushPresetSelect.addEventListener('change', () => {
-    const preset = brushLibrary.find((entry) => entry.id === brushPresetSelect.value);
-    if (!preset) return;
-    if (preset.runtime?.supported === false) {
-      brushStatus.textContent = preset.runtime.unsupportedReason || 'This Krita engine is not supported yet.';
-      brushPresetSelect.value = selectedBrushId;
-      return;
-    }
-    selectBrushPreset(preset);
-  });
-  brushImportBtn.addEventListener('click', () => brushFileInput.click());
-  brushFileInput.addEventListener('change', async () => {
-    const files = [...(brushFileInput.files || [])];
-    brushFileInput.value = '';
-    if (!files.length) return;
-    brushImportBtn.disabled = true;
-    brushStatus.textContent = `Importing ${files.length} brush resource${files.length === 1 ? '' : 's'}…`;
-    try {
-      const result = await addKritaBrushFiles(files);
-      brushLibrary = [...BUILTIN_BRUSHES, ...result.library];
-      updateBrushControls();
-      const firstSupported = result.added.find((entry) => entry.runtime?.supported !== false);
-      if (firstSupported) selectBrushPreset(firstSupported);
-      else if (result.added[0]?.runtime?.unsupportedReason) brushStatus.textContent = result.added[0].runtime.unsupportedReason;
-      const unsupported = result.added.filter((entry) => entry.runtime?.supported === false).length;
-      status.textContent = `Imported ${result.added.length} brush resource${result.added.length === 1 ? '' : 's'}${unsupported ? `; ${unsupported} require an unsupported Krita engine or external tip` : ''}.`;
-      toast(`Imported ${result.added.length} brush resource${result.added.length === 1 ? '' : 's'}.`);
-    } catch (error) {
-      brushStatus.textContent = error.message || 'Brush import failed.';
-      toast(error.message || 'Brush import failed.', 6000);
-    } finally { brushImportBtn.disabled = false; }
-  });
-  brushRemoveBtn.addEventListener('click', async () => {
-    const selected = brushLibrary.find((entry) => entry.id === selectedBrushId);
-    if (!selected || selected.format === 'Built-in') return;
-    if (!window.confirm(`Remove "${selected.name}" from the local brush library? Existing strokes keep their saved brush settings.`)) return;
-    brushLibrary = [...BUILTIN_BRUSHES, ...(await removeKritaBrush(selected.id))];
-    selectedBrushId = BUILTIN_BRUSHES[0].id;
-    selectBrushPreset(BUILTIN_BRUSHES[0]);
-    updateBrushControls();
-  });
-  brushStatus.textContent = 'Loading bundled Krita starter brushes…';
-  ensureStarterKritaBrushes().then((result) => {
-    brushLibrary = [...BUILTIN_BRUSHES, ...result.library];
-    updateBrushControls();
-    const starter = result.library.filter((entry) => entry.sourcePack === 'deevad-25.01');
-    if (starter.length >= 20) {
-      const supported = starter.filter((entry) => entry.runtime?.supported !== false).length;
-      brushStatus.textContent = `Starter library ready: ${starter.length} native Krita presets · ${supported} available in this browser renderer · CC0 by David Revoy.`;
-    } else {
-      brushStatus.textContent = starter.length
-        ? `Starter brush library is incomplete (${starter.length}/22). Rebuild the bundled resources with npm run prepare-brushes, then reload ChameleonVRM.`
-        : 'The bundled starter brush library could not be installed. Run npm run prepare-brushes, then reload ChameleonVRM. Built-in brushes remain available.';
-    }
-  }).catch(async (error) => {
-    const library = await loadKritaBrushLibrary().catch(() => []);
-    brushLibrary = [...BUILTIN_BRUSHES, ...library];
-    updateBrushControls();
-    const starter = library.filter((entry) => entry.sourcePack === 'deevad-25.01');
-    brushStatus.textContent = starter.length
-      ? `Starter library is incomplete (${starter.length}/22). Reopen Texture Paint to retry loading the bundled resource. ${error.message || error}`
-      : `Bundled starter brushes could not be loaded: ${error.message || error}. Run npm run prepare-brushes and reload ChameleonVRM. Built-in brushes remain available.`;
-  });
-  function syncBrushModeControls() {
-    brushColorField.hidden = maskMode;
-    maskGrayField.hidden = !maskMode;
-    fillInput.hidden = maskMode;
-    strokeInput.hidden = maskMode;
-    if (maskMode) {
-      const channel = maskGrayValue.toString(16).padStart(2, '0');
-      brushColor = `#${channel}${channel}${channel}`;
-    }
-  }
-  syncBrushModeControls();
-
   const exportPngBtn = h('button', { type: 'button' }, 'Export texture PNG');
   const exportOverlayBtn = h('button', { type: 'button' }, 'Export overlay PNG');
   const exportSvgBtn = h('button', { type: 'button' }, 'Export artwork SVG');
   const footer = h('footer', { class: 've-footer' }, status, h('div', { class: 've-export-actions' }, exportPngBtn, exportOverlayBtn, exportSvgBtn));
-  const main = h('main', { class: 've-main' }, texturesDock, modelPanel, splitHandle, stage, propsPanel);
-  windowEl.append(header, toolbar, main, footer);
+  windowEl.append(header, toolbar, h('main', { class: 've-main' }, texturesDock, modelPanel, stage, propsPanel), footer);
   overlay.append(windowEl);
   document.body.append(overlay);
   window.addEventListener('vector-paint-image-ready', onVectorImageReady);
   if (previewCanvas) requestAnimationFrame(resizePreview);
+
+  if (previewCanvas && paintContext?.THREE && paintContext?.renderer && paintContext?.camera) {
+    surfaceEngine = new SurfacePaintEngine({
+      THREE: paintContext.THREE,
+      renderer: paintContext.renderer,
+      camera: paintContext.camera,
+      canvas: previewCanvas,
+      meshes: g.meshes || [],
+      width, height,
+      onLiveTexture: (texture, enabled, erase) => manager.setLivePaintTexture?.(g, texture, enabled, erase, paintTarget),
+      onCommit: (stroke) => {
+        if (maskMode) { status.textContent = 'Direct 3D mask painting is not enabled in this first GPU pass. Use the UV Mask canvas for masks.'; return; }
+        if (sourceIsLocked()) { status.textContent = 'The selected source texture is locked. Unlock it before painting.'; return; }
+        const layer = activeLayer(data);
+        const points = stroke.points.map((point) => ({ x: point.u * width, y: point.v * height, pressure: point.pressure, anchor: point.anchor }));
+        layer.strokes.push({ id: newId(), points, width: stroke.width, color: stroke.color, opacity: stroke.opacity, brushId: stroke.brushId, hardness: stroke.hardness, spacing: stroke.spacing, erase: !!stroke.erase });
+        commit(); draw();
+        status.textContent = `GPU surface stroke committed (${points.length} UV samples).`;
+      },
+      onStatus: (message) => { status.textContent = message; },
+    });
+  }
+  function setSurfaceMode(enabled, tool = surfaceState.tool) {
+    if (maskMode && enabled) { status.textContent = 'Direct 3D mask painting is not yet connected to the effect-mask pipeline. Use the UV mask canvas for mask work.'; return; }
+    if (enabled && sourceIsLocked()) { status.textContent = 'Unlock the selected source texture in the layer list before enabling 3D painting.'; return; }
+    surfaceState.enabled = !!enabled;
+    surfaceState.tool = tool;
+    if (!enabled) { surfaceState.addPoint = false; surfaceAddPointBtn.classList.remove('is-active'); surfaceAddPointBtn.setAttribute('aria-pressed', 'false'); surfaceAddPointBtn.textContent = 'Add Point'; }
+    if (surfaceInput) surfaceInput.style.pointerEvents = surfaceState.enabled ? 'auto' : 'none';
+    surfaceModeBtn.textContent = `3D Paint: ${surfaceState.enabled ? 'On' : 'Off'}`;
+    surfaceModeBtn.classList.toggle('is-active', surfaceState.enabled);
+    surfaceModeBtn.setAttribute('aria-pressed', String(surfaceState.enabled));
+    surfaceVectorBtn.classList.toggle('is-active', surfaceState.tool === 'vector');
+    surfaceVectorBtn.setAttribute('aria-pressed', String(surfaceState.tool === 'vector'));
+    surfaceEraserBtn.classList.toggle('is-active', surfaceState.tool === 'eraser');
+    surfaceEraserBtn.setAttribute('aria-pressed', String(surfaceState.tool === 'eraser'));
+    if (!surfaceState.enabled) { surfaceEngine?.cancel(); surfaceVectorDrag = null; surfaceState.cursor = null; }
+    if (surfaceState.enabled) startSurfaceOverlayLoop();
+    else if (surfaceOverlayRaf) { cancelAnimationFrame(surfaceOverlayRaf); surfaceOverlayRaf = 0; renderSurfaceOverlay(); }
+  }
+  surfaceModeBtn.addEventListener('click', () => setSurfaceMode(!surfaceState.enabled, 'brush'));
+  surfaceVectorBtn.addEventListener('click', () => { setSurfaceMode(true, surfaceState.tool === 'vector' ? 'brush' : 'vector'); surfaceEraserBtn.classList.remove('is-active'); surfaceEraserBtn.setAttribute('aria-pressed', 'false'); });
+  surfaceEraserBtn.addEventListener('click', () => { setSurfaceMode(true, 'eraser'); surfaceEraserBtn.classList.add('is-active'); surfaceEraserBtn.setAttribute('aria-pressed', 'true'); surfaceVectorBtn.classList.remove('is-active'); surfaceVectorBtn.setAttribute('aria-pressed', 'false'); });
+  function resizeSurfaceOverlay() {
+    if (!surfaceInput) return;
+    const rect = surfaceInput.getBoundingClientRect(); const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.round(rect.width * dpr)), hgt = Math.max(1, Math.round(rect.height * dpr));
+    if (surfaceInput.width !== w || surfaceInput.height !== hgt) { surfaceInput.width = w; surfaceInput.height = hgt; }
+    return { width: rect.width, height: rect.height, dpr };
+  }
+  function projectSurfaceNode(point, rect) {
+    const THREE = paintContext?.THREE;
+    const v = resolveSurfaceAnchor(THREE, g.meshes || [], point.anchor, paintContext?.camera);
+    if (!v || v.z < -1 || v.z > 1) return null;
+    return { x: (v.x * .5 + .5) * rect.width, y: (-v.y * .5 + .5) * rect.height };
+  }
+  function projectSurfaceBrushRadius(point, rect) {
+    const THREE = paintContext?.THREE;
+    const anchor = point?.anchor;
+    if (!THREE || !anchor) return Math.max(2, Number(point?.width || 8) * 0.12);
+    const mesh = (g.meshes || []).find((item) => item.uuid === anchor.meshUuid);
+    const uvAttr = mesh?.geometry?.attributes?.uv;
+    if (!mesh || !uvAttr || !anchor.vertices?.length) return 4;
+    const [ia, ib, ic] = anchor.vertices;
+    const ax = uvAttr.getX(ia), ay = uvAttr.getY(ia);
+    const bx = uvAttr.getX(ib), by = uvAttr.getY(ib);
+    const cx = uvAttr.getX(ic), cy = uvAttr.getY(ic);
+    const denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+    if (Math.abs(denom) < 1e-9) return 4;
+    const getVertex = (index) => mesh.getVertexPosition ? mesh.getVertexPosition(index, new THREE.Vector3()) : new THREE.Vector3().fromBufferAttribute(mesh.geometry.attributes.position, index);
+    const va = getVertex(ia), vb = getVertex(ib), vc = getVertex(ic);
+    const projectUv = (u, v) => {
+      const wa = ((by - cy) * (u - cx) + (cx - bx) * (v - cy)) / denom;
+      const wb = ((cy - ay) * (u - cx) + (ax - cx) * (v - cy)) / denom;
+      const wc = 1 - wa - wb;
+      const local = va.clone().multiplyScalar(wa).add(vb.clone().multiplyScalar(wb)).add(vc.clone().multiplyScalar(wc));
+      const world = mesh.localToWorld(local);
+      const projected = world.project(paintContext.camera);
+      if (!Number.isFinite(projected.x) || !Number.isFinite(projected.y) || projected.z < -1 || projected.z > 1) return null;
+      return { x: (projected.x * .5 + .5) * rect.width, y: (-projected.y * .5 + .5) * rect.height };
+    };
+    const base = projectSurfaceNode(point, rect);
+    if (!base) return 4;
+    const du = Math.max(0.00001, Number(point.width || 8) * 0.5 / Math.max(1, width));
+    const dv = Math.max(0.00001, Number(point.width || 8) * 0.5 / Math.max(1, height));
+    const alongU = projectUv(anchor.uv[0] + du, anchor.uv[1]);
+    const alongV = projectUv(anchor.uv[0], anchor.uv[1] + dv);
+    const ru = alongU ? Math.hypot(alongU.x - base.x, alongU.y - base.y) : 0;
+    const rv = alongV ? Math.hypot(alongV.x - base.x, alongV.y - base.y) : 0;
+    return Math.max(1.5, Math.min(48, (ru + rv) * 0.5));
+  }
+  function renderSurfaceOverlay() {
+    if (!surfaceInput || !paintContext?.THREE) return;
+    const info = resizeSurfaceOverlay(); if (!info) return;
+    const ctx = surfaceInput.getContext('2d');
+    ctx.setTransform(info.dpr, 0, 0, info.dpr, 0, 0);
+    ctx.clearRect(0, 0, info.width, info.height);
+    if (surfaceState.tool === 'vector') {
+      for (const layer of data.layers) {
+        if (!layer.visible) continue;
+        for (const obj of layer.objects || []) {
+          if (!obj.surfaceVector) continue;
+          const projected = (obj.points || []).map((point, index) => ({ point, index, screen: projectSurfaceNode(point, info), radius: projectSurfaceBrushRadius(point, info) })).filter((item) => item.screen);
+          if (projected.length > 1) {
+            ctx.save();
+            ctx.strokeStyle = obj.stroke || '#ff4d9d'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+            for (let i = 0; i < projected.length - 1; i++) {
+              const a = projected[i], b = projected[i + 1];
+              const prev = projected[Math.max(0, i - 1)].screen;
+              const next = projected[Math.min(projected.length - 1, i + 2)].screen;
+              const curvedA = a.point.curveMode === 'smooth';
+              const curvedB = b.point.curveMode === 'smooth';
+              const c1 = curvedA ? { x: a.screen.x + (b.screen.x - prev.x) / 6, y: a.screen.y + (b.screen.y - prev.y) / 6 } : a.screen;
+              const c2 = curvedB ? { x: b.screen.x - (next.x - a.screen.x) / 6, y: b.screen.y - (next.y - a.screen.y) / 6 } : b.screen;
+              let prior = a.screen;
+              const widthA = Math.max(1, a.radius * 2), widthB = Math.max(1, b.radius * 2);
+              for (let step = 1; step <= 14; step++) {
+                const t = step / 14, mt = 1 - t;
+                const current = { x: mt*mt*mt*a.screen.x + 3*mt*mt*t*c1.x + 3*mt*t*t*c2.x + t*t*t*b.screen.x, y: mt*mt*mt*a.screen.y + 3*mt*mt*t*c1.y + 3*mt*t*t*c2.y + t*t*t*b.screen.y };
+                const smooth = t*t*(3-2*t);
+                ctx.beginPath(); ctx.moveTo(prior.x, prior.y); ctx.lineTo(current.x, current.y);
+                ctx.lineWidth = Math.max(1, widthA + (widthB - widthA) * smooth); ctx.stroke();
+                prior = current;
+              }
+            }
+            ctx.restore();
+          }
+          for (const item of projected) {
+            const selected = obj.id === selectedId && item.index === surfaceState.selectedNode;
+            if (selected) {
+              ctx.beginPath(); ctx.arc(item.screen.x, item.screen.y, item.radius, 0, Math.PI * 2);
+              ctx.strokeStyle = '#fff36b'; ctx.lineWidth = 1.5; ctx.stroke();
+            }
+            if (selected && item.point.curveMode === 'smooth' && projected.length > 1) {
+              const prev = projected[Math.max(0, item.index - 1)].screen;
+              const next = projected[Math.min(projected.length - 1, item.index + 1)].screen;
+              const handleIn = { x: item.screen.x - (next.x - prev.x) / 6, y: item.screen.y - (next.y - prev.y) / 6 };
+              const handleOut = { x: item.screen.x + (next.x - prev.x) / 6, y: item.screen.y + (next.y - prev.y) / 6 };
+              ctx.beginPath(); ctx.moveTo(handleIn.x, handleIn.y); ctx.lineTo(item.screen.x, item.screen.y); ctx.lineTo(handleOut.x, handleOut.y);
+              ctx.strokeStyle = '#fff36b'; ctx.lineWidth = 1; ctx.stroke();
+              for (const handle of [handleIn, handleOut]) { ctx.beginPath(); ctx.arc(handle.x, handle.y, 3, 0, Math.PI * 2); ctx.fillStyle = '#ffffff'; ctx.fill(); ctx.strokeStyle = '#17212b'; ctx.stroke(); }
+            }
+            const r = selected ? 6 : 4;
+            ctx.beginPath(); ctx.arc(item.screen.x, item.screen.y, r, 0, Math.PI * 2);
+            ctx.fillStyle = selected ? '#fff36b' : '#ff4d9d'; ctx.fill();
+            ctx.lineWidth = 2; ctx.strokeStyle = '#17212b'; ctx.stroke();
+          }
+        }
+      }
+    }
+    if (surfaceState.cursor) {
+      ctx.beginPath(); ctx.arc(surfaceState.cursor.x, surfaceState.cursor.y, Math.max(2, surfaceState.cursor.radius || surfaceState.brush.size / 2), 0, Math.PI * 2);
+      ctx.strokeStyle = surfaceState.brush.color || '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.beginPath(); ctx.arc(surfaceState.cursor.x, surfaceState.cursor.y, 2, 0, Math.PI * 2); ctx.fillStyle = '#fff'; ctx.fill();
+    }
+  }
+  function startSurfaceOverlayLoop() {
+    if (surfaceOverlayRaf || !surfaceState.enabled) return;
+    const tick = () => { surfaceOverlayRaf = 0; if (!surfaceState.enabled) return; renderSurfaceOverlay(); surfaceOverlayRaf = requestAnimationFrame(tick); };
+    surfaceOverlayRaf = requestAnimationFrame(tick);
+  }
+  function getNearestSurfaceNode(clientX, clientY) {
+    const rect = surfaceInput.getBoundingClientRect();
+    let nearest = null, best = 14 * 14;
+    for (const layer of data.layers) for (const obj of layer.objects || []) {
+      if (!obj.surfaceVector || !layer.visible) continue;
+      obj.points.forEach((point, index) => {
+        const pos = projectSurfaceNode(point, rect); if (!pos) return;
+        const dx = clientX - rect.left - pos.x, dy = clientY - rect.top - pos.y, d = dx*dx + dy*dy;
+        if (d < best) { best = d; nearest = { obj, index, layer }; }
+      });
+    }
+    return nearest;
+  }
+  function recalcSurfaceHandles(obj) {
+    if (!obj?.surfaceVector) return;
+    for (let i = 0; i < obj.points.length; i++) {
+      const point = obj.points[i];
+      if (point.curveMode !== 'smooth') { point.in = { x: point.x, y: point.y }; point.out = { x: point.x, y: point.y }; continue; }
+      const prev = obj.points[Math.max(0, i - 1)], next = obj.points[Math.min(obj.points.length - 1, i + 1)];
+      const dx = (next.x - prev.x) / 6, dy = (next.y - prev.y) / 6;
+      point.in = { x: point.x - dx, y: point.y - dy }; point.out = { x: point.x + dx, y: point.y + dy };
+    }
+  }
+  surfaceInput.addEventListener('contextmenu', (event) => event.preventDefault());
+  surfaceInput.addEventListener('pointerdown', (event) => {
+    if (!surfaceState.enabled || !surfaceEngine) return;
+    event.preventDefault(); event.stopPropagation(); surfaceInput.setPointerCapture(event.pointerId);
+    if (surfaceState.tool === 'brush' || surfaceState.tool === 'eraser') {
+      if (sourceIsLocked()) { status.textContent = 'Unlock the selected source texture before painting directly on the model.'; return; }
+      if (activeLayer(data).locked) { status.textContent = 'The selected paint layer is locked. Unlock it before painting.'; return; }
+      const style = { ...surfaceState.brush, erase: surfaceState.tool === 'eraser' };
+      if (surfaceEngine.begin(event, style)) status.textContent = `${surfaceState.tool === 'eraser' ? 'Erasing' : 'Painting'} directly on the ${paintTarget === 'overlay' ? 'Texture Paint overlay' : paintTarget === 'base' ? 'original texture' : 'replacement texture'} · GPU accelerated.`;
+      return;
+    }
+    if (sourceIsLocked()) { status.textContent = 'Unlock the selected source texture before editing 3D vector points.'; return; }
+    const nearest = getNearestSurfaceNode(event.clientX, event.clientY);
+    if (nearest) {
+      if (nearest.layer.locked) { status.textContent = 'That vector layer is locked. Unlock it before moving its points.'; return; }
+      selectedId = nearest.obj.id; data.activeLayerId = nearest.layer.id; surfaceState.selectedNode = nearest.index;
+      surfaceAddPointBtn.disabled = false;
+      surfaceVectorDrag = { pointerId: event.pointerId, obj: nearest.obj, index: nearest.index };
+      surfaceNodeSizeInput.disabled = false; surfaceSmoothBtn.disabled = false; surfaceNodeModeBtn.disabled = false;
+      const point = nearest.obj.points[nearest.index];
+      surfaceNodeSizeInput.value = String(point.width || surfaceState.brush.size);
+      const smooth = point.curveMode === 'smooth'; surfaceSmoothBtn.textContent = smooth ? 'Make Sharp' : 'Make Curved'; surfaceNodeModeBtn.textContent = smooth ? 'Point: Curved' : 'Point: Sharp';
+      renderLayers(); renderProperties(); renderSurfaceOverlay(); return;
+    }
+    if (activeLayer(data).locked) { status.textContent = 'The selected paint layer is locked. Unlock it before adding vector points.'; return; }
+    const hit = surfaceEngine.hit(event.clientX, event.clientY);
+    if (!hit?.uv) return;
+    let obj = data.layers.flatMap((layer) => layer.objects || []).find((item) => item.id === selectedId && item.surfaceVector);
+    if (!obj || !surfaceState.addPoint) {
+      obj = { id: newId(), type: 'path', surfaceVector: true, variableWidth: true, points: [], closed: false, fill: 'transparent', stroke: surfaceState.brush.color || '#ff4d9d', strokeWidth: surfaceState.brush.size, opacity: surfaceState.brush.opacity, rotation: 0 };
+      activeLayer(data).objects.push(obj); selectedId = obj.id;
+    }
+    const anchor = createSurfaceAnchor(paintContext.THREE, hit, g.meshes || []);
+    const point = { x: hit.uv.x * width, y: hit.uv.y * height, width: surfaceState.brush.size, curveMode: 'sharp', anchor };
+    obj.points.push(point); surfaceState.selectedNode = obj.points.length - 1;
+    surfaceAddPointBtn.disabled = false;
+    recalcSurfaceHandles(obj);
+    surfaceNodeSizeInput.disabled = false; surfaceSmoothBtn.disabled = false; surfaceNodeModeBtn.disabled = false;
+    surfaceNodeSizeInput.value = String(point.width); surfaceSmoothBtn.textContent = 'Make Curved'; surfaceNodeModeBtn.textContent = 'Point: Sharp';
+    commit(); renderProperties(); renderSurfaceOverlay();
+  });
+  surfaceInput.addEventListener('pointermove', (event) => {
+    if (!surfaceState.enabled) return;
+    event.stopPropagation();
+    const rect = surfaceInput.getBoundingClientRect();
+    if (surfaceEngine?.active) surfaceEngine.sample(event);
+    let cursorAnchor = surfaceEngine?.lastSample?.anchor ?? null;
+    if (!surfaceEngine?.active && (surfaceState.tool === 'brush' || surfaceState.tool === 'eraser')) {
+      const cursorHit = surfaceEngine?.hit(event.clientX, event.clientY);
+      if (cursorHit) cursorAnchor = createSurfaceAnchor(paintContext.THREE, cursorHit);
+    }
+    const cursorRadius = cursorAnchor ? projectSurfaceBrushRadius({ anchor: cursorAnchor, width: surfaceState.brush.size }, rect) : surfaceState.brush.size / 2;
+    surfaceState.cursor = { x: event.clientX - rect.left, y: event.clientY - rect.top, radius: cursorRadius };
+    if (surfaceVectorDrag?.pointerId === event.pointerId) {
+      const hit = surfaceEngine?.hit(event.clientX, event.clientY);
+      if (hit?.uv) {
+        const p = surfaceVectorDrag.obj.points[surfaceVectorDrag.index];
+        p.x = hit.uv.x * width; p.y = hit.uv.y * height; p.anchor = createSurfaceAnchor(paintContext.THREE, hit, g.meshes || []);
+        recalcSurfaceHandles(surfaceVectorDrag.obj);
+      }
+    }
+    renderSurfaceOverlay();
+  });
+  const finishSurfacePointer = (event) => {
+    if (surfaceEngine?.active) surfaceEngine.end();
+    if (surfaceVectorDrag?.pointerId === event.pointerId) { commit(); surfaceVectorDrag = null; draw(); }
+    renderSurfaceOverlay();
+  };
+  surfaceInput.addEventListener('pointerup', finishSurfacePointer);
+  surfaceInput.addEventListener('pointercancel', finishSurfacePointer);
 
   const maskTargetSelect = propsPanel.querySelector('.ve-mask-target');
   const clearMaskArtBtn = propsPanel.querySelector('.ve-clear-mask-art');
@@ -773,6 +833,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   }
   function switchMaskMode(next) {
     if (maskMode === next) return;
+    if (next && surfaceState.enabled) setSurfaceMode(false);
     // Keep an in-progress Bézier path as editable data when changing modes.
     if (draft?.type === 'path' && draft.points?.length >= 2) {
       const pendingPath = { id: newId(), ...draft };
@@ -801,7 +862,6 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     maskBtn.classList.toggle('is-active', maskMode);
     maskBtn.setAttribute('aria-pressed', String(maskMode));
     if (clearMaskArtBtn) clearMaskArtBtn.disabled = !maskMode || !hasPaint(maskPaintData);
-    syncBrushModeControls();
     if (maskMode) {
       // Masks are coverage maps, so enter with the Pen selected and filled shapes enabled.
       fillEnabled = true; fillCheck.checked = true;
@@ -916,6 +976,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     if (target === 'base' && !g.map?.image) { status.textContent = 'This material does not have an original image texture to edit.'; return; }
     if (target === 'replace' && !g.replace?.texture?.image) { status.textContent = 'Add a replacement texture before editing it.'; return; }
     if (paintTarget === target) return;
+    if (surfaceState.enabled) setSurfaceMode(false);
     if (draft?.type === 'path' && draft.points?.length >= 2) finishPath();
     else draft = null;
     persistCurrentTarget(false);
@@ -1064,66 +1125,10 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     layer.objects = layer.objects.filter((obj) => obj.id !== selectedId);
     if (before !== layer.objects.length) { selectedId = null; commit(); }
   }
-  function maskColorCss() { const channel = maskGrayValue.toString(16).padStart(2, '0'); return `#${channel}${channel}${channel}`; }
   function currentStyle() {
-    const paintColor = maskMode ? maskColorCss() : fillColor;
-    const lineColor = maskMode ? maskColorCss() : strokeColor;
-    return { fill: fillEnabled ? paintColor : 'transparent', stroke: strokeEnabled ? lineColor : 'transparent', strokeWidth, opacity };
+    return { fill: fillEnabled ? fillColor : 'transparent', stroke: strokeEnabled ? strokeColor : 'transparent', strokeWidth, opacity };
   }
   function newId() { return data.nextId++; }
-  function selectedBrushPath() {
-    return activeLayer(data).objects.find((obj) => obj.id === selectedId && obj.type === 'path') || null;
-  }
-  function currentBrushPathProperties() {
-    const snapshot = clone(brushRuntime);
-    snapshot.size = brushWidth;
-    if (snapshot.tipDataUrl || snapshot.tipFrames) {
-      const resourceId = selectedBrushId || 'imported-brush-tip';
-      data.brushResources ||= {};
-      data.brushResources[resourceId] = {
-        tipDataUrl: snapshot.tipDataUrl,
-        tipFrames: snapshot.tipFrames,
-        pipeMode: snapshot.pipeMode,
-        preserveColor: snapshot.preserveColor,
-        firstFrameOnly: snapshot.firstFrameOnly,
-      };
-      snapshot.tipResourceId = resourceId;
-      delete snapshot.tipDataUrl;
-      delete snapshot.tipFrames;
-    }
-    return {
-      brush: snapshot,
-      brushPresetId: selectedBrushId,
-      brushColor: maskMode ? maskColorCss() : brushColor,
-      brushOpacity,
-    };
-  }
-  function updateSelectedBrushPathFromControls(enableIfMissing = false) {
-    const obj = selectedBrushPath();
-    if (!obj || (!obj.brush && !enableIfMissing)) return false;
-    Object.assign(obj, currentBrushPathProperties());
-    return true;
-  }
-  function restoreBrushControlsFromPath(obj) {
-    if (!obj?.brush) return;
-    selectedBrushId = obj.brushPresetId || selectedBrushId;
-    brushRuntime = clone(obj.brush);
-    const resource = obj.brush.tipResourceId ? data.brushResources?.[obj.brush.tipResourceId] : null;
-    if (resource) brushRuntime = { ...brushRuntime, ...resource };
-    brushWidth = clamp(Number(brushRuntime.size) || brushWidth, 1, 512, 18);
-    brushOpacity = clamp(Number(obj.brushOpacity ?? 1), 0, 1, 1);
-    brushColor = obj.brushColor || brushColor;
-    brushInput.value = String(brushWidth);
-    brushHardnessInput.value = String(Math.round((brushRuntime.hardness ?? 1) * 100));
-    brushFlowInput.value = String(Math.round((brushRuntime.flow ?? 1) * 100));
-    brushSpacingInput.value = String(Math.round((brushRuntime.spacing ?? 0.12) * 100));
-    brushOpacityInput.value = String(Math.round(brushOpacity * 100));
-    pressureSizeCheck.checked = brushRuntime.pressureSize !== false;
-    pressureOpacityCheck.checked = !!brushRuntime.pressureOpacity;
-    brushPathCheck.checked = true;
-    brushPathCheck.disabled = false;
-    updateBrushControls();
-  }
   function coord(ev) {
     const rect = canvas.getBoundingClientRect();
     return { x: clamp((ev.clientX - rect.left) / rect.width * width, 0, width), y: clamp((ev.clientY - rect.top) / rect.height * height, 0, height) };
@@ -1199,11 +1204,8 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     ctx.save(); ctx.strokeStyle = tool === 'eraser' ? '#ff6b6b' : '#2d8cff'; ctx.fillStyle = 'rgba(45,140,255,.12)'; ctx.lineWidth = Math.max(1, Number(draft.strokeWidth || width / 1200)); ctx.setLineDash([8, 5]);
     if (draft.type === 'path') {
       const pts = [...draft.points];
-      if (draft.cursor) pts.push({ ...draft.cursor, in: draft.cursor, out: draft.cursor });
+      if (draft.cursor) pts.push({ x: draft.cursor.x, y: draft.cursor.y, in: draft.cursor, out: draft.cursor });
       if (pts.length) {
-        if (draft.brush && pts.length >= 2) {
-          drawBrushPath(ctx, { ...draft, points: pts }, width, height, { mask: maskMode, brushResources: data.brushResources });
-        }
         ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y);
         for (let i = 1; i < pts.length; i++) {
           const a = pts[i - 1].out ?? pts[i - 1], b = pts[i].in ?? pts[i];
@@ -1272,40 +1274,16 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     if (!maskMode && sourceIsLocked()) { status.textContent = 'The selected source texture is locked. Unlock it in the layer list first.'; return; }
     if (layer.locked) { status.textContent = 'This layer is locked. Unlock it in the layer list first.'; return; }
     if (tool === 'brush' || tool === 'eraser') {
-      const isPen = ev.pointerType === 'pen';
-      const rawPressure = Number(ev.pressure);
-      const sample = { ...p, pressure: isPen ? clamp(Number.isFinite(rawPressure) && rawPressure > 0 ? rawPressure : 0.5, 0.05, 1, 1) : 1, tiltX: Number(ev.tiltX) || 0, tiltY: Number(ev.tiltY) || 0, twist: Number(ev.twist) || 0, time: Number(ev.timeStamp) || Date.now() };
-      const strokeBrush = clone(brushRuntime);
-      strokeBrush.size = brushWidth;
-      if (strokeBrush.tipDataUrl) {
-        const resourceId = selectedBrushId || 'imported-brush-tip';
-        data.brushResources ||= {};
-        data.brushResources[resourceId] = {
-          tipDataUrl: strokeBrush.tipDataUrl,
-          tipFrames: strokeBrush.tipFrames,
-          pipeMode: strokeBrush.pipeMode,
-          preserveColor: strokeBrush.preserveColor,
-          firstFrameOnly: strokeBrush.firstFrameOnly,
-        };
-        strokeBrush.tipResourceId = resourceId;
-        delete strokeBrush.tipDataUrl;
-        delete strokeBrush.tipFrames;
-      }
-      const stroke = { id: newId(), points: [sample], color: maskMode ? maskColorCss() : brushColor, width: brushWidth, opacity: brushOpacity, brush: strokeBrush, erase: tool === 'eraser', mirrorX, mirrorY };
+      const stroke = { id: newId(), points: [p], color: brushColor, width: brushWidth, opacity, erase: tool === 'eraser', mirrorX, mirrorY };
       layer.strokes.push(stroke); gesture = { kind: 'stroke', stroke }; if (maskMode) refreshMaskOutput(false); draw(); return;
     }
     if (tool === 'pen') {
-      if (!draft) {
-        selectedId = null;
-        draft = { type: 'path', points: [], ...currentStyle(), mirrorX, mirrorY };
-        if (brushPathsEnabled) Object.assign(draft, currentBrushPathProperties());
-      }
+      if (!draft) draft = { type: 'path', points: [], ...currentStyle(), mirrorX, mirrorY };
       if (draft.points.length > 2 && Math.hypot(p.x - draft.points[0].x, p.y - draft.points[0].y) < Math.max(12, width / 160)) {
         draft.closed = true; finishPath(); return;
       }
       draft.cursor = null;
-      const pressure = ev.pointerType === 'pen' ? clamp(Number(ev.pressure) > 0 ? Number(ev.pressure) : 0.5, 0.05, 1, 1) : 1;
-      const anchor = { x: p.x, y: p.y, pressure, tiltX: Number(ev.tiltX) || 0, tiltY: Number(ev.tiltY) || 0, twist: Number(ev.twist) || 0, in: { x: p.x, y: p.y }, out: { x: p.x, y: p.y } };
+      const anchor = { x: p.x, y: p.y, in: { x: p.x, y: p.y }, out: { x: p.x, y: p.y } };
       draft.points.push(anchor); finishPathBtn.disabled = draft.points.length < 2; gesture = { kind: 'pen-handle', anchor, start: p, moved: false }; if (maskMode) refreshMaskOutput(false, true); draw(); return;
     }
     if (tool === 'rect' || tool === 'ellipse') {
@@ -1314,7 +1292,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     }
     if (tool === 'text') {
       const text = prompt('Text to place on the texture');
-      if (text) { layer.objects.push({ id: newId(), type: 'text', x: p.x, y: p.y, text, fontSize: Math.max(18, Math.round(width / 32)), fontFamily: 'sans-serif', fill: maskMode ? maskColorCss() : fillColor, stroke: 'transparent', strokeWidth, opacity, mirrorX, mirrorY }); selectedId = layer.objects.at(-1).id; commit(); renderProperties(); }
+      if (text) { layer.objects.push({ id: newId(), type: 'text', x: p.x, y: p.y, text, fontSize: Math.max(18, Math.round(width / 32)), fontFamily: 'sans-serif', fill: fillColor, stroke: 'transparent', strokeWidth, opacity, mirrorX, mirrorY }); selectedId = layer.objects.at(-1).id; commit(); renderProperties(); }
       return;
     }
     const selected = layer.objects.find((obj) => obj.id === selectedId);
@@ -1335,38 +1313,15 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   function pointerMove(ev) {
     if (!gesture) {
       cursorPos = coord(ev);
-      if (draft?.type === 'path') draft.cursor = {
-        ...cursorPos,
-        pressure: ev.pointerType === 'pen' ? clamp(Number(ev.pressure) > 0 ? Number(ev.pressure) : 0.5, 0.05, 1, 1) : 1,
-        tiltX: Number(ev.tiltX) || 0, tiltY: Number(ev.tiltY) || 0, twist: Number(ev.twist) || 0,
-      };
+      if (draft?.type === 'path') draft.cursor = cursorPos;
       draw();
       return;
     }
     const p = coord(ev), layer = activeLayer(data);
     cursorPos = p;
     if (gesture.kind === 'stroke') {
-      const pts = gesture.stroke.points;
-      const coalesced = typeof ev.getCoalescedEvents === 'function' ? ev.getCoalescedEvents() : [];
-      const samples = coalesced.length ? coalesced : [ev];
-      for (const eventSample of samples) {
-        const samplePoint = coord(eventSample);
-        const isPen = eventSample.pointerType === 'pen';
-        const rawPressure = Number(eventSample.pressure);
-        const sample = {
-          ...samplePoint,
-          pressure: isPen ? clamp(Number.isFinite(rawPressure) && rawPressure > 0 ? rawPressure : 0.5, 0.05, 1, 1) : 1,
-          tiltX: Number(eventSample.tiltX) || 0,
-          tiltY: Number(eventSample.tiltY) || 0,
-          twist: Number(eventSample.twist) || 0,
-          time: Number(eventSample.timeStamp) || Date.now(),
-        };
-        const last = pts.at(-1);
-        if (Math.hypot(sample.x - last.x, sample.y - last.y) > Math.max(0.35, brushWidth / 18)
-          || Math.abs((sample.pressure || 1) - (last.pressure || 1)) > 0.015
-          || Math.abs(sample.tiltX - (last.tiltX || 0)) > 1
-          || Math.abs(sample.tiltY - (last.tiltY || 0)) > 1) pts.push(sample);
-      }
+      const pts = gesture.stroke.points, last = pts.at(-1);
+      if (Math.hypot(p.x - last.x, p.y - last.y) > Math.max(1.5, brushWidth / 8)) pts.push(p);
       if (maskMode) refreshMaskOutput(false);
       draw();
     } else if (gesture.kind === 'pen-handle') {
@@ -1376,8 +1331,6 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
         const dx = p.x - gesture.anchor.x, dy = p.y - gesture.anchor.y;
         gesture.anchor.out = { x: p.x, y: p.y };
         gesture.anchor.in = { x: gesture.anchor.x - dx, y: gesture.anchor.y - dy };
-        if (ev.pointerType === 'pen' && Number(ev.pressure) > 0) gesture.anchor.pressure = clamp(Number(ev.pressure), 0.05, 1, 1);
-        gesture.anchor.tiltX = Number(ev.tiltX) || 0; gesture.anchor.tiltY = Number(ev.tiltY) || 0; gesture.anchor.twist = Number(ev.twist) || 0;
       }
       if (maskMode) refreshMaskOutput(false, true);
       draw();
@@ -1466,11 +1419,6 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     deleteObjectBtn.disabled = !obj;
     rotateInput.disabled = !obj;
     if (obj) {
-      brushPathCheck.disabled = obj.type !== 'path';
-      if (obj.type === 'path') {
-        brushPathCheck.checked = !!obj.brush;
-        if (obj.brush) restoreBrushControlsFromPath(obj);
-      }
       fillCheck.checked = obj.fill !== 'transparent';
       strokeCheck.checked = obj.stroke !== 'transparent';
       fillEnabled = obj.fill !== 'transparent'; strokeEnabled = obj.stroke !== 'transparent';
@@ -1482,9 +1430,6 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       opacity = Number(obj.opacity ?? 1);
       opacityInput.value = String(Math.round(opacity * 100));
       rotateInput.value = String(obj.rotation || 0);
-    } else {
-      brushPathCheck.disabled = false;
-      brushPathCheck.checked = brushPathsEnabled;
     }
   }
 

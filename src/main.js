@@ -896,8 +896,7 @@ initTexturePanel({
   },
   onResetPosition: resetVectorPreviewPosition,
   onTPose: setVectorPreviewTPose,
-  getAnimationsPaused: () => animsFrozen,
-  onToggleAnimations: (paused) => setAnimationsFrozen(paused),
+  paintContext: { THREE, renderer, camera },
 });
 
 // --------------------------------------------------------------- camera ----
@@ -1254,18 +1253,16 @@ function pauseVideos(pause) {
   }
 }
 const freezeBtn = $('btn-freeze');
-function setAnimationsFrozen(paused, { notify = true } = {}) {
-  animsFrozen = !!paused;
+freezeBtn.addEventListener('click', () => {
+  animsFrozen = !animsFrozen;
   freezeBtn.setAttribute('aria-pressed', String(animsFrozen));
   freezeBtn.dataset.icon = animsFrozen ? 'play' : 'pause';
   freezeBtn.title = animsFrozen ? 'Resume animations' : 'Stop all moving textures and props (use it if the model slows down)';
   freezeBtn.setAttribute('aria-label', freezeBtn.title);
   hydrateIcons();
-  pauseVideos(animsFrozen);
-  window.dispatchEvent(new CustomEvent('chameleon-animation-state', { detail: { paused: animsFrozen } }));
-  if (notify) toast(animsFrozen ? 'Animations stopped.' : 'Animations running.');
-}
-freezeBtn.addEventListener('click', () => setAnimationsFrozen(!animsFrozen));
+  if (!animsFrozen) pauseVideos(false);
+  toast(animsFrozen ? 'Animations stopped.' : 'Animations running.');
+});
 
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.1);

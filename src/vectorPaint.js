@@ -8,7 +8,6 @@ export function emptyPaintData() {
     nextId: 1,
     canvasWidth: null,
     canvasHeight: null,
-    brushResources: {},
     layers: [{ id: 1, name: 'Paint Layer 1', visible: true, locked: false, objects: [], strokes: [] }],
   };
 }
@@ -33,7 +32,6 @@ export function normalizePaintData(input) {
     nextId: Number.isInteger(input.nextId) ? input.nextId : 1,
     canvasWidth: Number.isFinite(input.canvasWidth) ? input.canvasWidth : null,
     canvasHeight: Number.isFinite(input.canvasHeight) ? input.canvasHeight : null,
-    brushResources: input.brushResources && typeof input.brushResources === 'object' ? input.brushResources : {},
     layers,
   };
 }
@@ -131,80 +129,38 @@ function imageFor(src) {
   return image;
 }
 
-function grayscaleCss(color) {
-  const match = /^#([0-9a-f]{6})$/i.exec(String(color || ''));
-  if (!match) return '#ffffff';
-  const value = match[1];
-  const r = parseInt(value.slice(0, 2), 16), g = parseInt(value.slice(2, 4), 16), b = parseInt(value.slice(4, 6), 16);
-  const gray = Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b).toString(16).padStart(2, '0');
-  return `#${gray}${gray}${gray}`;
-}
-
-function sampleBezierPath(points, closed = false, brush = {}) {
-  if (!Array.isArray(points) || points.length < 2) return (points || []).map((p) => ({ ...p, pressure: Number(p.pressure) || 1 }));
-  const output = [{ ...points[0], pressure: Number(points[0].pressure) || 1 }];
-  const segmentCount = points.length - 1 + (closed ? 1 : 0);
-  const size = Math.max(1, Number(brush.size) || 18);
-  const targetStep = Math.max(1.5, Math.min(8, size * 0.12));
-  for (let i = 0; i < segmentCount; i++) {
-    const from = points[i];
-    const to = points[(i + 1) % points.length];
-    const a = from.out ?? { x: from.x, y: from.y };
-    const b = to.in ?? { x: to.x, y: to.y };
-    const controlLength = Math.hypot(a.x - from.x, a.y - from.y)
-      + Math.hypot(b.x - a.x, b.y - a.y)
-      + Math.hypot(to.x - b.x, to.y - b.y);
-    const steps = Math.max(8, Math.min(512, Math.ceil(controlLength / targetStep)));
-    const p0 = Number(from.pressure) || 1;
-    const p1 = Number(to.pressure) || 1;
-    for (let step = 1; step <= steps; step++) {
-      const t = step / steps, u = 1 - t;
-      output.push({
-        x: u*u*u*from.x + 3*u*u*t*a.x + 3*u*t*t*b.x + t*t*t*to.x,
-        y: u*u*u*from.y + 3*u*u*t*a.y + 3*u*t*t*b.y + t*t*t*to.y,
-        pressure: p0 + (p1 - p0) * t,
-        tiltX: (Number(from.tiltX) || 0) + ((Number(to.tiltX) || 0) - (Number(from.tiltX) || 0)) * t,
-        tiltY: (Number(from.tiltY) || 0) + ((Number(to.tiltY) || 0) - (Number(from.tiltY) || 0)) * t,
-        twist: (Number(from.twist) || 0) + ((Number(to.twist) || 0) - (Number(from.twist) || 0)) * t,
-      });
+function drawVariablePath(ctx, points, closed = false) {
+  if (!points?.length) return;
+  const count = closed ? points.length : points.length - 1;
+  if (count <= 0) return;
+  for (let i = 0; i < count; i++) {
+    const a = points[i], b = points[(i + 1) % points.length];
+    const c1 = a.out ?? { x: a.x, y: a.y };
+    const c2 = b.in ?? { x: b.x, y: b.y };
+    const steps = 18;
+    let prev = { x: a.x, y: a.y, width: Number(a.width || 8) };
+    for (let j = 1; j <= steps; j++) {
+      const t = j / steps, mt = 1 - t;
+      const x = mt*mt*mt*a.x + 3*mt*mt*t*c1.x + 3*mt*t*t*c2.x + t*t*t*b.x;
+      const y = mt*mt*mt*a.y + 3*mt*mt*t*c1.y + 3*mt*t*t*c2.y + t*t*t*b.y;
+      // Smooth cubic interpolation prevents abrupt diameter jumps between control points.
+      const w0 = Number(a.width || 8), w1 = Number(b.width || 8);
+      const smooth = t*t*(3-2*t);
+      const next = { x, y, width: w0 + (w1-w0)*smooth };
+      ctx.beginPath(); ctx.moveTo(prev.x, prev.y); ctx.lineTo(next.x, next.y);
+      ctx.lineWidth = Math.max(0.5, (prev.width + next.width) * 0.5);
+      ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke();
+      prev = next;
     }
   }
-  return output;
+  if (!closed) {
+    const first = points[0], last = points.at(-1);
+    ctx.beginPath(); ctx.arc(first.x, first.y, Math.max(0.25, Number(first.width || 8) * 0.5), 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(last.x, last.y, Math.max(0.25, Number(last.width || 8) * 0.5), 0, Math.PI*2); ctx.fill();
+  }
 }
 
-export function drawBrushPath(ctx, path, width, height, { mask = false, brushResources = {}, applyMirror = true } = {}) {
-  if (!path?.brush || path.stroke === 'transparent' || !Array.isArray(path.points) || path.points.length < 2) return;
-  const resource = path.brush.tipResourceId ? brushResources[path.brush.tipResourceId] : null;
-  const brush = resource?.tipDataUrl ? { ...path.brush, ...resource } : path.brush;
-  const points = sampleBezierPath(path.points, !!path.closed, brush);
-  const color = mask ? grayscaleCss(path.brushColor || '#ffffff') : (path.brushColor || '#ffffff');
-  drawBrushStroke(ctx, {
-    id: path.id,
-    points,
-    brush,
-    color,
-    opacity: Math.max(0, Math.min(1, Number(path.opacity ?? 1) * Number(path.brushOpacity ?? 1))),
-    erase: false,
-    mirrorX: applyMirror ? !!path.mirrorX : false,
-    mirrorY: applyMirror ? !!path.mirrorY : false,
-  }, width, height, mask);
-}
-
-export function renderBrushPathRaster(path, width, height, { mask = false, brushResources = {} } = {}) {
-  const canvas = document.createElement('canvas');
-  canvas.width = width; canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  const points = path?.points || [];
-  const cx = points.length ? (Math.min(...points.map((p) => p.x)) + Math.max(...points.map((p) => p.x))) / 2 : 0;
-  const cy = points.length ? (Math.min(...points.map((p) => p.y)) + Math.max(...points.map((p) => p.y))) / 2 : 0;
-  ctx.save();
-  if (path?.rotation) { ctx.translate(cx, cy); ctx.rotate((path.rotation * Math.PI) / 180); ctx.translate(-cx, -cy); }
-  drawBrushPath(ctx, path, width, height, { mask, brushResources, applyMirror: true });
-  ctx.restore();
-  return canvas;
-}
-
-function drawObject(ctx, obj, mask = false, brushResources = {}, width = ctx.canvas.width, height = ctx.canvas.height) {
+function drawObject(ctx, obj, mask = false) {
   ctx.save();
   const pts = obj.type === 'path' ? (obj.points || []) : [];
   const cx = obj.type === 'rect' || obj.type === 'ellipse' || obj.type === 'image' ? obj.x + obj.w / 2 : pts.length ? (Math.min(...pts.map((p) => p.x)) + Math.max(...pts.map((p) => p.x))) / 2 : obj.x;
@@ -214,8 +170,8 @@ function drawObject(ctx, obj, mask = false, brushResources = {}, width = ctx.can
   ctx.lineWidth = Math.max(0.1, Number(obj.strokeWidth ?? 2));
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  ctx.fillStyle = mask ? (obj.fill && obj.fill !== 'transparent' ? grayscaleCss(obj.fill) : 'transparent') : (obj.fill || 'transparent');
-  ctx.strokeStyle = mask ? (obj.stroke && obj.stroke !== 'transparent' ? grayscaleCss(obj.stroke) : 'transparent') : (obj.stroke || '#ffffff');
+  ctx.fillStyle = mask ? (obj.fill && obj.fill !== 'transparent' ? '#ffffff' : 'transparent') : (obj.fill || 'transparent');
+  ctx.strokeStyle = mask ? (obj.stroke && obj.stroke !== 'transparent' ? '#ffffff' : 'transparent') : (obj.stroke || '#ffffff');
   if (obj.type === 'image') {
     const image = imageFor(obj.src);
     if (image?.complete && image.naturalWidth) {
@@ -250,216 +206,48 @@ function drawObject(ctx, obj, mask = false, brushResources = {}, width = ctx.can
     pathOnCanvas(ctx, obj.points, !!obj.closed);
   }
   if (obj.fill && obj.fill !== 'transparent' && (obj.type !== 'path' || obj.closed)) ctx.fill();
-  if (obj.type === 'path' && obj.brush && obj.stroke !== 'transparent') {
-    // The path geometry remains editable. Brush dabs are regenerated from its
-    // Bézier anchors every time the document renders, so size/flow/spacing and
-    // preset changes never bake into the saved vector document.
-    drawBrushPath(ctx, obj, width, height, { mask, brushResources, applyMirror: false });
-  } else if (obj.stroke && obj.stroke !== 'transparent') ctx.stroke();
+  if (obj.stroke && obj.stroke !== 'transparent') {
+    if (obj.variableWidth && obj.type === 'path') { ctx.strokeStyle = obj.stroke; ctx.fillStyle = obj.stroke; drawVariablePath(ctx, obj.points || [], !!obj.closed); }
+    else ctx.stroke();
+  }
   ctx.restore();
 }
 
-const brushStampCache = new Map();
-function parseCssColor(color) {
-  const probe = document.createElement('canvas').getContext('2d');
-  probe.fillStyle = '#ffffff';
-  probe.fillStyle = color || '#ffffff';
-  probe.fillRect(0, 0, 1, 1);
-  return [...probe.getImageData(0, 0, 1, 1).data];
-}
-
-function createBrushStamp(brush, color, mask = false) {
-  const tip = brush?.tipDataUrl || '';
-  const tipKey = tip ? `${tip.length}:${tip.slice(0, 28)}:${tip.slice(-28)}` : '';
-  const key = JSON.stringify([tipKey, brush?.tipType || 'circle', brush?.hardness, brush?.aspectRatio, brush?.spikes, brush?.preserveColor, brush?.colorAsMask, mask, color]);
-  if (brushStampCache.has(key)) return brushStampCache.get(key);
-  const size = 128;
-  let sourcePixels = null;
-  let hasTransparency = false;
-  if (brush?.tipDataUrl) {
-    const image = imageFor(brush.tipDataUrl);
-    if (!image?.complete || !image.naturalWidth) return null;
-    const source = document.createElement('canvas');
-    source.width = size; source.height = size;
-    const sourceCtx = source.getContext('2d', { willReadFrequently: true });
-    sourceCtx.drawImage(image, 0, 0, size, size);
-    sourcePixels = sourceCtx.getImageData(0, 0, size, size).data;
-    for (let i = 3; i < sourcePixels.length; i += 4) {
-      if (sourcePixels[i] < 250) { hasTransparency = true; break; }
-    }
-    // Krita's ColorAsMask=0 permits a colored predefined tip. Keep its RGB
-    // values in normal texture mode; mask mode always converts coverage to gray.
-    if (brush.preserveColor && !mask) {
-      brushStampCache.set(key, source);
-      return source;
-    }
-  }
-  const stamp = document.createElement('canvas');
-  stamp.width = size; stamp.height = size;
-  const stampCtx = stamp.getContext('2d');
-  const frame = stampCtx.createImageData(size, size);
-  const [r, g, b] = parseCssColor(color);
-  const hardness = Math.max(0, Math.min(1, Number(brush?.hardness ?? 1)));
-  const aspect = Math.max(0.1, Math.min(4, Number(brush?.aspectRatio ?? 1)));
-  const tipType = String(brush?.tipType || 'circle').toLowerCase();
-  const spikes = Math.max(2, Math.min(32, Number(brush?.spikes || 2)));
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const i = (y * size + x) * 4;
-      let coverage = 0;
-      if (sourcePixels) {
-        const alpha = sourcePixels[i + 3] / 255;
-        const luminance = (0.2126 * sourcePixels[i] + 0.7152 * sourcePixels[i + 1] + 0.0722 * sourcePixels[i + 2]) / 255;
-        const luminanceMask = brush.colorAsMask === true || (!hasTransparency && !brush.preserveColor);
-        coverage = alpha * (luminanceMask ? 1 - luminance : 1);
-      } else {
-        const nx = (x + 0.5 - size / 2) / (size / 2);
-        const ny = (y + 0.5 - size / 2) / (size / 2);
-        let shape;
-        if (tipType === 'square' || tipType === 'rectangle') shape = Math.max(Math.abs(nx), Math.abs(ny / aspect));
-        else if (tipType === 'diamond') shape = Math.abs(nx) + Math.abs(ny / aspect);
-        else if (tipType === 'star' || tipType === 'polygon') {
-          const angle = Math.atan2(ny / aspect, nx);
-          const radial = Math.hypot(nx, ny / aspect);
-          const edge = tipType === 'star' ? (0.58 + 0.42 * Math.abs(Math.cos((spikes / 2) * angle))) : (0.72 + 0.28 * Math.cos(spikes * angle));
-          shape = radial / Math.max(0.15, edge);
-        } else shape = Math.hypot(nx, ny / aspect);
-        if (shape <= hardness) coverage = 1;
-        else if (shape >= 1) coverage = 0;
-        else {
-          const t = (shape - hardness) / Math.max(0.001, 1 - hardness);
-          coverage = 1 - (t * t * (3 - 2 * t));
-        }
-      }
-      frame.data[i] = r; frame.data[i + 1] = g; frame.data[i + 2] = b;
-      frame.data[i + 3] = Math.round(Math.max(0, Math.min(1, coverage)) * 255);
-    }
-  }
-  stampCtx.putImageData(frame, 0, 0);
-  brushStampCache.set(key, stamp);
-  if (brushStampCache.size > 96) brushStampCache.delete(brushStampCache.keys().next().value);
-  return stamp;
-}
-
-function evaluateSensorCurve(value, curve) {
-  const input = Math.max(0, Math.min(1, Number(value ?? 1)));
-  if (!Array.isArray(curve) || curve.length < 2) return input;
-  if (input <= curve[0][0]) return curve[0][1];
-  if (input >= curve[curve.length - 1][0]) return curve[curve.length - 1][1];
-  for (let i = 1; i < curve.length; i++) {
-    const a = curve[i - 1], b = curve[i];
-    if (input <= b[0]) {
-      const t = (input - a[0]) / Math.max(0.000001, b[0] - a[0]);
-      return a[1] + (b[1] - a[1]) * t;
-    }
-  }
-  return input;
-}
-
-function stableRandom(seed, index) {
-  let value = 2166136261;
-  const text = `${seed ?? ''}:${index}`;
-  for (let i = 0; i < text.length; i++) value = Math.imul(value ^ text.charCodeAt(i), 16777619);
-  value += value << 13; value ^= value >>> 7; value += value << 3; value ^= value >>> 17; value += value << 5;
-  return (value >>> 0) / 4294967295;
-}
-
-function drawBrushStroke(ctx, stroke, width, height, mask) {
-  const brush = stroke.brush || {};
-  const color = mask ? (stroke.erase ? '#000000' : (stroke.color || '#ffffff')) : (stroke.erase ? '#ffffff' : (stroke.color || '#ffffff'));
-  const baseSize = Math.max(1, Number(brush.size || stroke.width || 18));
-  const spacing = Math.max(0.03, Math.min(2, Number(brush.spacing ?? 0.15)));
-  const points = stroke.points || [];
-  const dabs = points.length ? [{ ...points[0], directionAngle: 0 }] : [];
-  for (let i = 1; i < points.length; i++) {
-    const a = points[i - 1], b = points[i];
-    const dx = b.x - a.x, dy = b.y - a.y;
-    const distance = Math.hypot(dx, dy);
-    const step = Math.max(1, baseSize * spacing);
-    const count = Math.max(1, Math.ceil(distance / step));
-    for (let j = 1; j <= count; j++) {
-      const t = j / count;
-      dabs.push({
-        x: a.x + dx * t, y: a.y + dy * t,
-        pressure: (Number(a.pressure) || 1) * (1 - t) + (Number(b.pressure) || 1) * t,
-        tiltX: (Number(a.tiltX) || 0) * (1 - t) + (Number(b.tiltX) || 0) * t,
-        tiltY: (Number(a.tiltY) || 0) * (1 - t) + (Number(b.tiltY) || 0) * t,
-        twist: Number(b.twist) || 0,
-        directionAngle: Math.atan2(dy, dx),
-      });
-    }
-  }
-  const frames = Array.isArray(brush.tipFrames) && brush.tipFrames.length ? brush.tipFrames : null;
-  const pipeMode = String(brush.pipeMode || 'constant').toLowerCase();
-  variants(ctx, width, height, !!stroke.mirrorX, !!stroke.mirrorY, () => {
-    ctx.save();
-    ctx.globalCompositeOperation = mask ? 'source-over' : (stroke.erase ? 'destination-out' : 'source-over');
-    for (let dabIndex = 0; dabIndex < dabs.length; dabIndex++) {
-      const point = dabs[dabIndex];
-      const pressure = Math.max(0.05, Math.min(1, Number(point.pressure ?? 1)));
-      const sizePressure = evaluateSensorCurve(pressure, brush.pressureSizeCurve);
-      const opacityPressure = evaluateSensorCurve(pressure, brush.pressureOpacityCurve);
-      const flowPressure = evaluateSensorCurve(pressure, brush.pressureFlowCurve);
-      const sizeFactor = brush.pressureSize ? (0.18 + sizePressure * 0.82) : 1;
-      const diameter = baseSize * sizeFactor;
-      const alphaFactor = (Number(stroke.opacity ?? 1)) * (Number(brush.flow ?? 1))
-        * (brush.pressureOpacity ? opacityPressure : 1) * (brush.pressureFlow ? flowPressure : 1);
-      const aspect = Math.max(0.1, Math.min(4, Number(brush.aspectRatio ?? 1)));
-      let frameIndex = 0;
-      if (frames?.length > 1) {
-        if (pipeMode === 'incremental') frameIndex = dabIndex % frames.length;
-        else if (pipeMode === 'random') frameIndex = Math.floor(stableRandom(stroke.id, dabIndex) * frames.length);
-        else if (pipeMode === 'pressure') frameIndex = Math.round(pressure * (frames.length - 1));
-        else if (pipeMode === 'angle') frameIndex = Math.round(((point.directionAngle + Math.PI) / (Math.PI * 2)) * (frames.length - 1));
-      }
-      const tipDataUrl = frames?.[frameIndex] || brush.tipDataUrl;
-      const stamp = createBrushStamp({ ...brush, tipDataUrl }, color, mask);
-      if (!stamp) continue;
-      let angle = (Number(brush.angle) || 0) * Math.PI / 180;
-      if (brush.rotationMode === 'drawingangle') angle += point.directionAngle || 0;
-      else if (brush.rotationMode === 'tilt') angle += Math.atan2(point.tiltY || 0, point.tiltX || 0) + Math.PI / 2;
-      else if (brush.rotationMode === 'twist') angle += (Number(point.twist) || 0) * Math.PI / 180;
-      ctx.save();
-      ctx.globalAlpha = Math.max(0, Math.min(1, alphaFactor));
-      ctx.translate(point.x, point.y);
-      if (angle) ctx.rotate(angle);
-      ctx.drawImage(stamp, -diameter / 2, -(diameter * aspect) / 2, diameter, diameter * aspect);
-      ctx.restore();
-    }
-    ctx.restore();
-  });
-}
-
-function drawStroke(ctx, stroke, width, height, mask = false, brushResources = {}) {
+function drawStroke(ctx, stroke, width, height, mask = false) {
   if (!stroke.points?.length) return;
-  if (stroke.brush) {
-    const resource = stroke.brush.tipResourceId ? brushResources[stroke.brush.tipResourceId] : null;
-    const brush = resource?.tipDataUrl ? { ...stroke.brush, ...resource } : stroke.brush;
-    drawBrushStroke(ctx, { ...stroke, brush }, width, height, mask); return;
-  }
   variants(ctx, width, height, !!stroke.mirrorX, !!stroke.mirrorY, () => {
     ctx.save();
-    // Legacy strokes remain supported for documents created before the brush engine.
+    // A mask eraser paints black instead of removing alpha, so it can hide
+    // previously existing white mask coverage as well as newly drawn strokes.
     ctx.globalCompositeOperation = mask ? 'source-over' : (stroke.erase ? 'destination-out' : 'source-over');
     ctx.globalAlpha = Math.max(0, Math.min(1, Number(stroke.opacity ?? 1)));
-    ctx.strokeStyle = mask ? (stroke.erase ? '#000000' : (stroke.color || '#ffffff')) : (stroke.color || '#ffffff');
+    ctx.strokeStyle = mask ? (stroke.erase ? '#000000' : '#ffffff') : (stroke.color || '#ffffff');
     ctx.lineWidth = Math.max(0.5, Number(stroke.width || 8));
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-    ctx.beginPath();
-    ctx.moveTo(stroke.points[0].x, stroke.points[0].y);
-    for (let i = 1; i < stroke.points.length; i++) ctx.lineTo(stroke.points[i].x, stroke.points[i].y);
-    if (stroke.points.length === 1) ctx.lineTo(stroke.points[0].x + 0.01, stroke.points[0].y + 0.01);
-    ctx.stroke();
+    if (stroke.points.length > 1 && stroke.points.some((p) => Number.isFinite(p.pressure) || Number.isFinite(p.width))) {
+      for (let i = 1; i < stroke.points.length; i++) {
+        const a = stroke.points[i - 1], b = stroke.points[i];
+        const wa = Number(a.width || stroke.width) * (Number(a.pressure) || 1);
+        const wb = Number(b.width || stroke.width) * (Number(b.pressure) || 1);
+        ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+        ctx.lineWidth = Math.max(0.5, (wa + wb) * 0.5); ctx.stroke();
+      }
+    } else {
+      ctx.beginPath(); ctx.moveTo(stroke.points[0].x, stroke.points[0].y);
+      for (let i = 1; i < stroke.points.length; i++) ctx.lineTo(stroke.points[i].x, stroke.points[i].y);
+      if (stroke.points.length === 1) ctx.lineTo(stroke.points[0].x + 0.01, stroke.points[0].y + 0.01);
+      ctx.stroke();
+    }
     ctx.restore();
   });
 }
 
-export function renderPaintLayerRaster(layer, width, height, { mask = false, brushResources = {} } = {}) {
+export function renderPaintLayerRaster(layer, width, height, { mask = false } = {}) {
   const canvas = document.createElement('canvas');
   canvas.width = width; canvas.height = height;
   const ctx = canvas.getContext('2d');
-  for (const stroke of layer.strokes || []) drawStroke(ctx, stroke, width, height, mask, brushResources);
+  for (const stroke of layer.strokes || []) drawStroke(ctx, stroke, width, height, mask);
   return canvas;
 }
 
@@ -480,18 +268,17 @@ export function renderArtwork(data, width, height, { mask = false } = {}) {
   const output = document.createElement('canvas');
   output.width = width; output.height = height;
   const ctx = output.getContext('2d');
-  const normalized = normalizePaintData(data);
-  for (const layer of normalized.layers) {
+  for (const layer of normalizePaintData(data).layers) {
     if (!layer.visible) continue;
     // Keep mixed drawing operations ordered. In particular, mask erasers must
     // be able to hide earlier art while later white brush/vector/image work can
     // reveal that area again.
     for (const operation of orderedPaintOperations(layer)) {
       if (operation.kind === 'stroke') {
-        drawStroke(ctx, operation.item, width, height, mask, normalized.brushResources);
+        drawStroke(ctx, operation.item, width, height, mask);
       } else {
         const obj = operation.item;
-        variants(ctx, width, height, !!obj.mirrorX, !!obj.mirrorY, () => drawObject(ctx, obj, mask, normalized.brushResources, width, height));
+        variants(ctx, width, height, !!obj.mirrorX, !!obj.mirrorY, () => drawObject(ctx, obj, mask));
       }
     }
   }
@@ -517,7 +304,7 @@ const pathD = (points, closed = false) => {
 function objectSvg(obj) {
   const bounds = obj.type === 'path' ? (() => { const xs = (obj.points || []).map((p) => p.x), ys = (obj.points || []).map((p) => p.y); return { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs)-Math.min(...xs), h: Math.max(...ys)-Math.min(...ys) }; })() : { x: obj.x, y: obj.y, w: obj.w || 0, h: obj.h || 0 };
   const cx = bounds.x + bounds.w / 2, cy = bounds.y + bounds.h / 2;
-  const common = `opacity="${Number(obj.opacity ?? 1)}" fill="${esc(obj.fill || 'none')}" stroke="${esc(obj.brush ? 'none' : (obj.stroke || 'none'))}" stroke-width="${Number(obj.strokeWidth ?? 2)}" stroke-linecap="round" stroke-linejoin="round"`;
+  const common = `opacity="${Number(obj.opacity ?? 1)}" fill="${esc(obj.fill || 'none')}" stroke="${esc(obj.stroke || 'none')}" stroke-width="${Number(obj.strokeWidth ?? 2)}" stroke-linecap="round" stroke-linejoin="round"`;
   if (obj.type === 'image') return `<image href="${esc(obj.src)}" x="${obj.x}" y="${obj.y}" width="${obj.w}" height="${obj.h}" opacity="${Number(obj.opacity ?? 1)}" transform="rotate(${Number(obj.rotation || 0)} ${obj.x + obj.w / 2} ${obj.y + obj.h / 2})"/>`;
   if (obj.type === 'rect') return `<rect x="${obj.x}" y="${obj.y}" width="${obj.w}" height="${obj.h}" ${common} transform="rotate(${Number(obj.rotation || 0)} ${obj.x + obj.w / 2} ${obj.y + obj.h / 2})"/>`;
   if (obj.type === 'ellipse') return `<ellipse cx="${obj.x + obj.w / 2}" cy="${obj.y + obj.h / 2}" rx="${Math.abs(obj.w / 2)}" ry="${Math.abs(obj.h / 2)}" ${common} transform="rotate(${Number(obj.rotation || 0)} ${obj.x + obj.w / 2} ${obj.y + obj.h / 2})"/>`;
@@ -526,32 +313,22 @@ function objectSvg(obj) {
 }
 
 export function artworkSvg(data, width, height) {
-  const normalized = normalizePaintData(data);
-  const layers = normalized.layers.map((layer) => {
+  const layers = normalizePaintData(data).layers.map((layer) => {
     if (!layer.visible) return '';
-    const operations = orderedPaintOperations(layer).map((operation) => {
-      if (operation.kind === 'stroke') {
-        const canvas = document.createElement('canvas'); canvas.width = width; canvas.height = height;
-        drawStroke(canvas.getContext('2d'), operation.item, width, height, false, normalized.brushResources);
-        return `<image href="${canvas.toDataURL('image/png')}" x="0" y="0" width="${width}" height="${height}"/>`;
-      }
-      const obj = operation.item;
+    // Preserve editable vector elements in SVG. Brush strokes are exported as
+    // one transparent raster layer; the live canvas and PNG/VRM renderers use
+    // the exact mixed creation order from orderedPaintOperations().
+    const raster = renderPaintLayerRaster(layer, width, height);
+    const hasRaster = layer.strokes?.length;
+    const image = hasRaster ? `<image href="${raster.toDataURL('image/png')}" x="0" y="0" width="${width}" height="${height}"/>` : '';
+    const vectors = (layer.objects || []).map((obj) => {
       const transforms = [[false, false]];
       if (obj.mirrorX) transforms.push([true, false]);
       if (obj.mirrorY) transforms.push([false, true]);
       if (obj.mirrorX && obj.mirrorY) transforms.push([true, true]);
-      return transforms.map(([mx, my]) => {
-        const transform = mx || my ? ` transform="${mx && my ? `translate(${width} ${height}) scale(-1 -1)` : mx ? `translate(${width} 0) scale(-1 1)` : `translate(0 ${height}) scale(1 -1)}`}"` : '';
-        const vector = objectSvg(obj);
-        if (obj.type !== 'path' || !obj.brush) return `<g${transform}>${vector}</g>`;
-        const raster = renderBrushPathRaster({ ...obj, mirrorX: false, mirrorY: false }, width, height, { brushResources: normalized.brushResources });
-        const image = `<image href="${raster.toDataURL('image/png')}" x="0" y="0" width="${width}" height="${height}"/>`;
-        // Keep the path fill editable in SVG and place its brush rendering as a
-        // raster image in the same operation slot for visual fidelity.
-        return `<g${transform}>${vector}${image}</g>`;
-      }).join('');
+      return transforms.map(([mx, my]) => `<g${mx || my ? ` transform="${mx && my ? `translate(${width} ${height}) scale(-1 -1)` : mx ? `translate(${width} 0) scale(-1 1)` : `translate(0 ${height}) scale(1 -1)`}"` : ''}>${objectSvg(obj)}</g>`).join('');
     }).join('');
-    return `<g id="layer-${layer.id}" opacity="1">${operations}</g>`;
+    return `<g id="layer-${layer.id}" opacity="1">${image}${vectors}</g>`;
   }).join('');
   return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${layers}</svg>`;
 }

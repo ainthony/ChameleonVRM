@@ -136,10 +136,7 @@ export function bakeLayered({ base, hsl, tint = null, layers = [], paint = null,
       const a = (l.pix[i + 3] / 255) * l.opacity;
       if (a <= 0) continue;
       let m = 1;
-      if (l.maskPix) {
-        m = Math.min(1, Math.max(0, (LUMA[0] * toLinear[l.maskPix[i]] + LUMA[1] * toLinear[l.maskPix[i + 1]] + LUMA[2] * toLinear[l.maskPix[i + 2]]) * (l.maskPix[i + 3] / 255)));
-        if (l.invertMask) m = 1 - m;
-      }
+      if (l.maskPix) m = Math.min(1, Math.max(0, (LUMA[0] * toLinear[l.maskPix[i]] + LUMA[1] * toLinear[l.maskPix[i + 1]] + LUMA[2] * toLinear[l.maskPix[i + 2]]) * (l.maskPix[i + 3] / 255)));
       const t = m * a;
       r += (toLinear[l.pix[i]] - r) * t;
       g += (toLinear[l.pix[i + 1]] - g) * t;

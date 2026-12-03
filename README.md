@@ -40,22 +40,6 @@ Code is MIT ([LICENSE](LICENSE)). Example avatars and artwork belong to their cr
 
 Built with three.js, @pixiv/three-vrm, Kalidokit and MediaPipe.
 
-## Bundled Krita brush starter library
-
-The project automatically prepares a curated starter selection of 22 native Krita `.kpp` presets from David Revoy (Deevad)'s 2025-01 brush bundle. The brush resources are CC0 1.0; attribution and the source checksum are recorded in `public/resources/brushes/ATTRIBUTION.md`. The bundle is downloaded during `npm run dev` / `npm run build` asset preparation when the network is available, verified against the author's published SHA-256, checked for its embedded author/license metadata, and kept in `public/resources/brushes/`. The verified native bundle is included in the repository, so users do not need to download or manually install the starter pack. On first opening Texture Paint, ChameleonVRM installs the selected presets into its local IndexedDB brush library without overwriting imported brushes.
-
-The starter selection includes basic and soft painting, oval/airbrush, pencil/detail, textured, bristle, and dry-texture presets. Only brush engines implemented by the current browser renderer are enabled; other included native Krita presets remain visible with an unsupported-engine explanation until their renderer is added. The bundled library is loaded automatically when Texture Paint opens. If the bundled resource is missing or invalid, restore it with `npm run prepare-brushes` and restart the application. The app still starts with its built-in brushes if the optional resource preparation fails.
-
-To verify or restore the bundled starter resource:
-
-```bash
-npm run prepare-brushes
-```
-
-To force a refresh in Windows PowerShell, set `$env:FORCE_KRITA_BRUSH_REFRESH = "1"` before running `npm run prepare-brushes`.
-
-The downloaded `.bundle` is under 100 MB and can be committed to GitHub with the project if you want the resource physically present in the repository after the first successful preparation. The app code remains MIT; the bundled brush resources retain their separate CC0 license.
-
 ## UV Texture Paint Editor
 
 The Textures panel now includes **Open Texture Paint** for each texture and **Draw Mask** for each texture-effect layer.
@@ -111,23 +95,6 @@ Animated masks remain animated until Draw Mask is entered. The editor asks befor
 
 Brush strokes, erasers, vector shapes, paths, and image layers are composited in their creation order. This means an eraser hides earlier artwork, while later white artwork can reveal that area again. Imported grayscale masks preserve their linear-light luminance and source alpha; images added as paint layers use their alpha channel as a white stencil.
 
+## GPU 3D Texture Paint
 
-### Krita brush presets (experimental compatibility)
-
-Texture Paint includes a local **Brush library · Krita**. Import native `.kpp` presets or `.bundle` collections; the importer retains the original KPP resource and resolves bundle brush-tip dependencies. PNG, GIMP GBR, and GIH tips can also be imported directly. GIH image hoses support constant, incremental, random, pressure-based, and stroke-direction frame selection. Brush resources are stored in the browser's IndexedDB library, and tip data used by a stroke is embedded in that paint document so the stroke remains renderable if a library preset is later removed.
-
-The first browser renderer targets Krita's **Pixel Brush** engine, including procedural auto tips and predefined bitmap tips. It maps size, opacity, flow, spacing, pressure sensor curves, and supported rotation inputs. Unsupported Krita engines are shown as unavailable rather than silently approximated. Pixel Brush presets that enable unsupported features such as pattern modulation, dual brushes, time-based airbrush buildup, or scatter are marked as partial compatibility. This is not yet a replacement for Krita's complete native C++ brush engine, so not every preset will render identically.
-
-Brush strokes use Pointer Events, including tablet pen pressure, tilt, twist, and coalesced pointer samples when the browser/device exposes them. Mouse input remains supported. In Draw Mask, the color picker is replaced with a black-to-white grayscale control: black hides the Follow UV effect, white reveals it, and gray partially reveals it. The same imported preset can be used in both Texture Paint and Draw Mask.
-
-## Included Krita starter brushes
-
-This build includes David Revoy's `Deevad_25.01.bundle` at `public/resources/brushes/deevad-bundle_25.01.bundle`. The bundle metadata identifies the author and CC-0 license. The app installs a curated 22-preset selection into the local brush library on first use; no separate brush download or manual import is needed. The original `.kpp` files and bundle dependencies are retained.
-
-The browser renderer currently targets compatible Krita Pixel Brush presets. Presets that depend on unsupported Krita brush engines are not silently treated as supported.
-
-## Non-destructive Krita-brushed vector paths
-
-Texture Paint Pen paths can use the currently selected Krita-compatible brush. The editable Bézier anchors and handles remain the source geometry; brush stamps are regenerated at render time. Select a brushed path to edit its stored brush preset, size, hardness, flow, opacity, spacing, and supported pressure settings. These controls update the avatar preview and mask preview live without converting the path to raster strokes.
-
-The same brushed paths are supported by normal texture painting and Follow UV mask painting. PNG/VRM output is rasterized at export time; SVG export keeps the path geometry as SVG and embeds a transparent raster pass for the brush appearance where the SVG format cannot represent the brush engine directly.
+The Texture Paint editor includes a GPU-first direct 3D painting path. It raycasts the selected material's mesh, writes instanced brush dabs into a WebGL render target, and stores editable strokes and surface-anchored vector points. The 3D path can target the transparent overlay, unlocked original texture, or unlocked replacement texture. See [docs/GPU-3D-PAINT.md](docs/GPU-3D-PAINT.md) for architecture, Krita brush compatibility, and current limitations.
