@@ -353,7 +353,7 @@ function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) 
     const material = materialList[materialIndex] ?? materialList[0];
     // The first visible surface is authoritative. If it belongs to another
     // texture group, do not skip it and accidentally paint through the model.
-    if (!materialSet.has(material) || !hit.uv) return null;
+    if (!materialSet.has(material) || (!hit.uv && !hit.uv1)) return null;
     const object = hit.object;
     const texture = material.map ?? group.map ?? null;
     if (texture?.matrixAutoUpdate) texture.updateMatrix();
