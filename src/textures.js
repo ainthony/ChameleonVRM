@@ -181,6 +181,8 @@ export class TextureManager {
             paintData: emptyPaintData(),
             paintCanvas: null,
             paintTexture: null,
+            livePaintTexture: null,
+            livePaintErase: false,
             basePaintData: emptyPaintData(),
             replacePaintData: emptyPaintData(),
             basePaintCanvas: null,
@@ -484,7 +486,7 @@ export class TextureManager {
     const previewTarget = g.paintPreviewTarget ?? 'auto';
     const showReplacement = !!g.replace && previewTarget !== 'base';
     const activeMap = previewTarget === 'base' ? effectiveBaseMap : showReplacement ? effectiveReplaceMap : effectiveBaseMap;
-    const wantMap = activeMap ?? (on.length || g.paintTexture ? whiteTexture() : null);
+    const wantMap = activeMap ?? (on.length || g.paintTexture || g.livePaintTexture ? whiteTexture() : null);
 
     for (const m of g.materials) {
       if (m.map !== wantMap) {
@@ -522,6 +524,9 @@ export class TextureManager {
       const fx = m.userData.fx;
       fx.uPaint.value = g.paintTexture ?? whiteTexture();
       fx.uPaintOn.value = paintVisible && g.paintTexture && hasPaint(g.paintData) ? 1 : 0;
+      fx.uLivePaint.value = g.livePaintTexture ?? whiteTexture();
+      fx.uLivePaintOn.value = g.livePaintTexture ? 1 : 0;
+      fx.uLivePaintErase.value = g.livePaintErase ? 1 : 0;
       if (!viaColor && tintActive(g.tint)) fx.uTint.value.set(...tintHs(g.tint), g.tint.amount);
       else fx.uTint.value.set(0, 0, 0);
       if (viaColor) fx.uHsl.value.set(0, 1, 0);
@@ -651,6 +656,23 @@ export class TextureManager {
   setPaintPreviewTarget(g, target = 'auto') {
     if (!g) return;
     g.paintPreviewTarget = ['base', 'replace'].includes(target) ? target : 'auto';
+    this.apply(g);
+  }
+  /** Attach a transient GPU-painted UV overlay without touching the saved document. */
+  setLivePaintTexture(g, texture, { erase = false } = {}) {
+    if (!g) return;
+    g.livePaintTexture = texture ?? null;
+    g.livePaintErase = !!erase;
+    if (g.livePaintTexture) {
+      g.livePaintTexture.colorSpace = THREE.SRGBColorSpace;
+      g.livePaintTexture.flipY = false;
+    }
+    this.apply(g);
+  }
+  clearLivePaintTexture(g) {
+    if (!g) return;
+    g.livePaintTexture = null;
+    g.livePaintErase = false;
     this.apply(g);
   }
 
