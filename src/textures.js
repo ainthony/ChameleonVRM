@@ -54,7 +54,7 @@ export function colorizeColor(c, t) {
   c.lerpColors(src, c, t.amount);
 }
 
-export const newLayer = (id) => ({ id, on: false, mode: 'screen', opacity: 1, speed: 1, layer: null, mask: null, maskBase: null, maskPaintData: null, maskPaintTexture: null });
+export const newLayer = (id) => ({ id, on: false, mode: 'screen', opacity: 1, speed: 1, layer: null, mask: null, maskBase: null, maskPaintData: null, maskPaintTexture: null, maskInverted: false });
 /** Storage name of a file slot. Layer 0 keeps the original names ('layer', 'mask') so older saves still load. */
 const slotName = (layer, kind) => (kind === 'replace' ? 'replace' : layer.id === 0 ? kind : `${kind}${layer.id}`);
 const disposeLayer = (l) => {
@@ -72,12 +72,12 @@ function resizePaintDocument(input, width, height) {
   const oldH = Number(data.canvasHeight) || height;
   if (oldW !== width || oldH !== height) {
     const sx = width / oldW, sy = height / oldH, sw = Math.sqrt(sx * sy);
+    if (data.symmetry) { if (Number.isFinite(data.symmetry.x)) data.symmetry.x *= sx; if (Number.isFinite(data.symmetry.y)) data.symmetry.y *= sy; }
     for (const layer of data.layers) {
       for (const obj of layer.objects ?? []) {
         if (obj.type === 'path') {
           for (const point of obj.points ?? []) {
             point.x *= sx; point.y *= sy;
-            if (Number.isFinite(point.width)) point.width *= sw;
             for (const key of ['in', 'out']) if (point[key]) { point[key].x *= sx; point[key].y *= sy; }
           }
         } else {
@@ -246,7 +246,7 @@ export class TextureManager {
     try {
       const state = {};
       for (const g of this.groups) {
-        const custom = g.layers.length > 1 || g.layers[0].id !== 0 || g.layers.some((l) => l.on || l.mode !== 'screen' || l.opacity !== 1 || l.speed !== 1 || hasPaint(l.maskPaintData) || !!l.maskBase?.file);
+        const custom = g.layers.length > 1 || g.layers[0].id !== 0 || g.layers.some((l) => l.on || l.mode !== 'screen' || l.opacity !== 1 || l.speed !== 1 || l.maskInverted || hasPaint(l.maskPaintData) || !!l.maskBase?.file);
         if (g.hidden || g.paintVisible === false || g.basePaintLocked === false || g.replacePaintLocked === false || g.opacity !== 1 || g.replaceOpacity !== 1 || g.replaceSpeed !== 1 || hslActive(g.hsl) || tintActive(g.tint) || custom) {
           state[g.key] = {
             hidden: g.hidden,
@@ -259,7 +259,7 @@ export class TextureManager {
             tint: { ...g.tint },
             replaceSpeed: g.replaceSpeed,
             nextId: g.nextId,
-            layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, opacity: l.opacity, speed: l.speed })),
+            layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, opacity: l.opacity, speed: l.speed, maskInverted: !!l.maskInverted })),
           };
         }
       }
@@ -290,7 +290,7 @@ export class TextureManager {
       replaceSpeed: g.replaceSpeed,
       nextId: g.nextId,
       replace: g.replace?.file ?? null,
-      layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, opacity: l.opacity, speed: l.speed, layer: l.layer?.file ?? null, mask: l.mask?.file ?? null, maskBase: l.maskBase?.file ?? null, maskPaintData: l.maskPaintData ? copyPaintData(l.maskPaintData) : null })),
+      layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, opacity: l.opacity, speed: l.speed, maskInverted: !!l.maskInverted, layer: l.layer?.file ?? null, mask: l.mask?.file ?? null, maskBase: l.maskBase?.file ?? null, maskPaintData: l.maskPaintData ? copyPaintData(l.maskPaintData) : null })),
     }));
   }
 
@@ -349,7 +349,7 @@ export class TextureManager {
       const old = g.layers;
       const next = s.layers.map((ls) => {
         const l = old.find((x) => x.id === ls.id) ?? newLayer(ls.id);
-        Object.assign(l, { on: ls.on, mode: ls.mode, opacity: ls.opacity, speed: ls.speed, maskPaintData: ls.maskPaintData ? copyPaintData(ls.maskPaintData) : null });
+        Object.assign(l, { on: ls.on, mode: ls.mode, opacity: ls.opacity, speed: ls.speed, maskInverted: !!ls.maskInverted, maskPaintData: ls.maskPaintData ? copyPaintData(ls.maskPaintData) : null });
         return l;
       });
       for (const l of old) {
@@ -423,6 +423,7 @@ export class TextureManager {
           mode: l.mode === 'uv' ? 'uv' : 'screen',
           opacity: unit(l.opacity),
           speed: num(l.speed, 0, 4, 1),
+          maskInverted: !!l.maskInverted,
         }));
         g.nextId = Math.max(Number.isInteger(s.nextId) ? s.nextId : 0, ...g.layers.map((l) => l.id + 1));
       }
@@ -521,12 +522,6 @@ export class TextureManager {
       const fx = m.userData.fx;
       fx.uPaint.value = g.paintTexture ?? whiteTexture();
       fx.uPaintOn.value = paintVisible && g.paintTexture && hasPaint(g.paintData) ? 1 : 0;
-      fx.uPaintLive.value = g.livePaintTexture ?? fx.uPaintLive.value ?? whiteTexture();
-      fx.uPaintLiveOn.value = g.livePaintTexture ? 1 : 0;
-      fx.uPaintLiveErase.value = g.livePaintErase ? 1 : 0;
-      fx.uPaintLiveTarget.value = g.livePaintTarget && g.livePaintTarget !== 'overlay' ? 1 : 0;
-      const liveOriginal = g.livePaintTarget === 'base' ? g.map : (g.replacePaintBaseMedia?.texture ?? g.replace?.texture);
-      fx.uPaintLiveOriginal.value = liveOriginal ?? whiteTexture();
       if (!viaColor && tintActive(g.tint)) fx.uTint.value.set(...tintHs(g.tint), g.tint.amount);
       else fx.uTint.value.set(0, 0, 0);
       if (viaColor) fx.uHsl.value.set(0, 1, 0);
@@ -539,6 +534,7 @@ export class TextureManager {
         fx[`uLayer${i}`].value = l?.layer.texture ?? whiteTexture();
         fx[`uMask${i}`].value = l?.maskPaintTexture ?? l?.mask?.texture ?? whiteTexture();
         fx[`uHasMask${i}`].value = l && (l.mask || l.maskPaintTexture) ? 1 : 0;
+        fx[`uInvertMask${i}`].value = l?.maskInverted && (l.mask || l.maskPaintTexture) ? 1 : 0;
         fx[`uAlpha${i}`].value = l ? l.opacity : 1;
       }
     }
@@ -592,7 +588,7 @@ export class TextureManager {
   texturePaintKey(g, target) { return this.fileKey(g, target === 'base' ? 'paintBase' : 'paintReplace'); }
 
   /** Composite one editable vector document over the selected underlying image without mutating that source. */
-  updateSourcePaintTexture(g, target) {
+  updateSourcePaintTexture(g, target, { preview = false } = {}) {
     const isBase = target === 'base';
     const dataKey = isBase ? 'basePaintData' : 'replacePaintData';
     const canvasKey = isBase ? 'basePaintCanvas' : 'replacePaintCanvas';
@@ -613,12 +609,14 @@ export class TextureManager {
     const [width, height] = imageSize(sourceImage, 4096);
     const sizedDoc = resizePaintDocument(doc, width, height);
     g[dataKey] = sizedDoc;
+    const previewScale = preview ? Math.min(1, 512 / Math.max(width, height)) : 1;
     const canvas = document.createElement('canvas');
-    canvas.width = width; canvas.height = height;
+    canvas.width = Math.max(1, Math.round(width * previewScale));
+    canvas.height = Math.max(1, Math.round(height * previewScale));
     const ctx = canvas.getContext('2d');
     try {
-      ctx.drawImage(sourceImage, 0, 0, width, height);
-      if (hasPaint(sizedDoc)) ctx.drawImage(renderArtwork(sizedDoc, width, height), 0, 0);
+      ctx.drawImage(sourceImage, 0, 0, canvas.width, canvas.height);
+      if (hasPaint(sizedDoc)) ctx.drawImage(renderArtwork(sizedDoc, width, height, { previewMaxSide: preview ? 512 : 0, cacheId: `paint:${g.key}:${target}` }), 0, 0, canvas.width, canvas.height);
     } catch (err) {
       console.warn(`[textures] couldn't composite ${target} texture paint for ${g.label}:`, err);
       return;
@@ -684,7 +682,7 @@ export class TextureManager {
   }
 
   /** Rebuild the transparent UV artwork texture. The original/replacement image remains the material base. */
-  updatePaintTexture(g) {
+  updatePaintTexture(g, { preview = false } = {}) {
     if (!hasPaint(g.paintData)) {
       g.paintTexture?.dispose();
       g.paintTexture = null;
@@ -697,11 +695,11 @@ export class TextureManager {
     const oldW = Number(data.canvasWidth) || w, oldH = Number(data.canvasHeight) || h;
     if (hasPaint(data) && (oldW !== w || oldH !== h)) {
       const sx = w / oldW, sy = h / oldH, sw = Math.sqrt(sx * sy);
+      if (data.symmetry) { if (Number.isFinite(data.symmetry.x)) data.symmetry.x *= sx; if (Number.isFinite(data.symmetry.y)) data.symmetry.y *= sy; }
       for (const layer of data.layers) {
         for (const obj of layer.objects) {
           if (obj.type === 'path') for (const point of obj.points ?? []) {
             point.x *= sx; point.y *= sy;
-            if (Number.isFinite(point.width)) point.width *= sw;
             for (const key of ['in', 'out']) if (point[key]) { point[key].x *= sx; point[key].y *= sy; }
           } else { obj.x *= sx; obj.y *= sy; if (Number.isFinite(obj.w)) obj.w *= sx; if (Number.isFinite(obj.h)) obj.h *= sy; if (obj.fontSize) obj.fontSize *= sw; }
         }
@@ -710,7 +708,7 @@ export class TextureManager {
     }
     data.canvasWidth = w; data.canvasHeight = h;
     g.paintData = data;
-    g.paintCanvas = renderArtwork(data, w, h);
+    g.paintCanvas = renderArtwork(data, w, h, { previewMaxSide: preview ? 512 : 0, cacheId: `paint:${g.key}:overlay` });
     if (!g.paintTexture) {
       g.paintTexture = new THREE.CanvasTexture(g.paintCanvas);
       g.paintTexture.colorSpace = THREE.SRGBColorSpace;
@@ -720,24 +718,6 @@ export class TextureManager {
       g.paintTexture.image = g.paintCanvas;
     }
     g.paintTexture.needsUpdate = true;
-  }
-
-  /** Attach or remove a transient GPU paint texture while a 3D stroke is active. It is never persisted. */
-  setLivePaintTexture(g, texture, enabled = true, erase = false, target = 'overlay') {
-    if (!g) return;
-    g.livePaintTexture = enabled ? texture : null;
-    g.livePaintErase = enabled && erase;
-    g.livePaintTarget = enabled ? (target === 'base' || target === 'replace' ? target : 'overlay') : 'overlay';
-    const original = g.livePaintTarget === 'base' ? g.map : (g.replacePaintBaseMedia?.texture ?? g.replace?.texture);
-    for (const mat of g.materials ?? []) {
-      const fx = mat.userData?.fx;
-      if (!fx?.uPaintLive || !fx?.uPaintLiveOn) continue;
-      fx.uPaintLive.value = texture ?? whiteTexture();
-      fx.uPaintLiveOn.value = enabled && texture ? 1 : 0;
-      fx.uPaintLiveErase.value = enabled && erase ? 1 : 0;
-      if (fx.uPaintLiveTarget) fx.uPaintLiveTarget.value = enabled && g.livePaintTarget !== 'overlay' ? 1 : 0;
-      if (fx.uPaintLiveOriginal) fx.uPaintLiveOriginal.value = original ?? whiteTexture();
-    }
   }
 
   /** Replace an artwork document atomically (one global undo step), persist it per model, and refresh the avatar. */
@@ -856,8 +836,9 @@ export class TextureManager {
   }
 
   /** Install a runtime-only CanvasTexture for the edited mask. The user's imported mask remains untouched in layer.mask. */
-  setPaintMaskCanvas(g, layer, canvas) {
+  setPaintMaskCanvas(g, layer, canvas, { refresh = true } = {}) {
     if (!g || !layer || !canvas) return;
+    const created = !layer.maskPaintTexture;
     if (!layer.maskPaintTexture) {
       layer.maskPaintTexture = new THREE.CanvasTexture(canvas);
       layer.maskPaintTexture.colorSpace = THREE.SRGBColorSpace;
@@ -866,8 +847,10 @@ export class TextureManager {
       layer.maskPaintTexture.image = canvas;
     }
     layer.maskPaintTexture.needsUpdate = true;
-    this.apply(g);
-    this.emit();
+    // The existing shader uniform already references this texture object. Only
+    // rebuild material state the first time the runtime mask texture is created.
+    if (created || refresh) this.apply(g);
+    if (refresh) this.emit();
   }
 
   clearPaintMaskPreview(g, layer, refresh = true) {
@@ -993,6 +976,15 @@ export class TextureManager {
 
   setEffectOn(g, on, layer = g.layers[0]) {
     layer.on = on;
+    this.apply(g);
+    this.save();
+    this.emit();
+  }
+
+  /** Invert the effective grayscale mask without modifying its source or editable paint document. */
+  setMaskInverted(g, inverted, layer = g.layers[0]) {
+    if (!g || !layer) return;
+    layer.maskInverted = !!inverted;
     this.apply(g);
     this.save();
     this.emit();

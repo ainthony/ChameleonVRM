@@ -115,13 +115,8 @@ function makeFlat(original) {
     uBaseAlpha: { value: 1 }, // opacity of a replacement texture
     uHsl: { value: new THREE.Vector3(0, 1, 0) }, // per-texture recolour: hue (radians), saturation x, lightness +/-
     uTint: { value: new THREE.Vector3(0, 0, 0) }, // colorize: hue 0..1, saturation 0..1, amount (0 = off)
-    uPaint: { value: whiteTexture() }, // committed vector / brush artwork in UV space
+    uPaint: { value: whiteTexture() }, // transparent vector / brush artwork in UV space
     uPaintOn: { value: 0 },
-    uPaintLive: { value: whiteTexture() }, // transient GPU render-target overlay during a 3D stroke
-    uPaintLiveOn: { value: 0 },
-    uPaintLiveErase: { value: 0 },
-    uPaintLiveTarget: { value: 0 }, // 0 = transparent overlay, 1 = source texture (base/replacement)
-    uPaintLiveOriginal: { value: whiteTexture() }, // source image used to reveal through live eraser strokes
   };
   for (let i = 0; i < MAX_LAYERS; i++) {
     fx[`uLayer${i}`] = { value: whiteTexture() };
@@ -129,6 +124,7 @@ function makeFlat(original) {
     fx[`uOn${i}`] = { value: 0 };
     fx[`uMode${i}`] = { value: 0 }; // 0 = UV, 1 = screen
     fx[`uHasMask${i}`] = { value: 0 };
+    fx[`uInvertMask${i}`] = { value: 0 };
     fx[`uAlpha${i}`] = { value: 1 };
   }
   m.userData.fx = fx;
@@ -143,11 +139,9 @@ function makeFlat(original) {
       Object.assign(shader.uniforms, fx);
       const range = [...Array(MAX_LAYERS).keys()];
       const decls = range
-        .map((i) => `uniform sampler2D uLayer${i}; uniform sampler2D uMask${i}; uniform float uOn${i}; uniform float uMode${i}; uniform float uHasMask${i}; uniform float uAlpha${i};`)
+        .map((i) => `uniform sampler2D uLayer${i}; uniform sampler2D uMask${i}; uniform float uOn${i}; uniform float uMode${i}; uniform float uHasMask${i}; uniform float uInvertMask${i}; uniform float uAlpha${i};`)
         .join('\n');
-      common += `\nuniform vec2 uRes;\nuniform float uBaseAlpha;\nuniform vec3 uHsl;\nuniform vec3 uTint;\nuniform sampler2D uPaint;\nuniform float uPaintOn;\nuniform sampler2D uPaintLive;\nuniform float uPaintLiveOn;\nuniform float uPaintLiveErase;
-uniform float uPaintLiveTarget;
-uniform sampler2D uPaintLiveOriginal;
+      common += `\nuniform vec2 uRes;\nuniform float uBaseAlpha;\nuniform vec3 uHsl;\nuniform vec3 uTint;\nuniform sampler2D uPaint;\nuniform float uPaintOn;
 vec3 colorize( vec3 c ) {
   // Hue and saturation from the tint, lightness from the texture. Lightness is judged in roughly sRGB (sqrt),
   // and HSL to RGB uses the branch-free form, so this stays a handful of cheap maths per pixel.
@@ -177,6 +171,7 @@ vec3 recolor( vec3 c ) {
            float k${i} = uHasMask${i} > 0.5
              ? clamp( dot( maskSample${i}.rgb, vec3( 0.2126, 0.7152, 0.0722 ) ) * maskSample${i}.a, 0.0, 1.0 )
              : 1.0;
+           if ( uHasMask${i} > 0.5 && uInvertMask${i} > 0.5 ) k${i} = 1.0 - k${i};
            col = mix( col, layer${i}.rgb, k${i} * layer${i}.a * uAlpha${i} );
          }`
         )
@@ -184,34 +179,20 @@ vec3 recolor( vec3 c ) {
       frag = frag.replace(
         '#include <map_fragment>',
         `vec4 baseS = texture2D( map, vMapUv );
-         vec4 liveS = uPaintLiveOn > 0.5 ? texture2D( uPaintLive, vMapUv ) : vec4(0.0);
-         // Source-target painting is composited before recolour and Follow UV effects.
-         // Erasing reveals the immutable source image rather than cutting a hole in it.
-         if ( uPaintLiveOn > 0.5 && uPaintLiveTarget > 0.5 ) {
-           if ( uPaintLiveErase > 0.5 ) {
-             vec4 originalS = texture2D( uPaintLiveOriginal, vMapUv );
-             baseS.rgb = mix( baseS.rgb, originalS.rgb, liveS.a );
-             baseS.a = mix( baseS.a, originalS.a, liveS.a );
-           } else {
-             vec3 sourceLiveRgb = liveS.rgb / max( liveS.a, 0.0001 );
-             baseS.rgb = mix( baseS.rgb, sourceLiveRgb, liveS.a );
-           }
-         }
          vec3 col = ( uHsl.x != 0.0 || uHsl.y != 1.0 || uHsl.z != 0.0 ) ? recolor( baseS.rgb ) : baseS.rgb;
          if ( uTint.z > 0.0 ) col = colorize( col );
          // gl_FragCoord has y up; layers are stored with v down, so flip it for screen mode.
          vec2 screenUv = vec2( gl_FragCoord.x / uRes.x, 1.0 - gl_FragCoord.y / uRes.y );
          ${blend}
          float outAlpha = baseS.a * uBaseAlpha;
-         if ( uPaintOn > 0.5 ) { vec4 paintS = texture2D( uPaint, vMapUv ); if (uPaintLiveTarget < 0.5 && uPaintLiveErase > 0.5) paintS.a *= (1.0 - liveS.a); col = mix( col, paintS.rgb, paintS.a ); outAlpha = paintS.a + outAlpha * ( 1.0 - paintS.a ); }
-         if ( uPaintLiveOn > 0.5 && uPaintLiveTarget < 0.5 && uPaintLiveErase < 0.5 ) { vec3 liveRgb = liveS.rgb / max(liveS.a, 0.0001); col = mix(col, liveRgb, liveS.a); outAlpha = liveS.a + outAlpha * (1.0 - liveS.a); }
+         if ( uPaintOn > 0.5 ) { vec4 paintS = texture2D( uPaint, vMapUv ); col = mix( col, paintS.rgb, paintS.a ); outAlpha = paintS.a + outAlpha * ( 1.0 - paintS.a ); }
          diffuseColor.rgb *= col;
          diffuseColor.a *= outAlpha;`
       );
     }
     shader.fragmentShader = frag.replace('#include <common>', `#include <common>\n${common}`);
   };
-  m.customProgramCacheKey = () => (m.map ? 'flat-fx-v12-gpu-paint-source-target' : 'flat-plain-v2');
+  m.customProgramCacheKey = () => (m.map ? 'flat-fx-v10-mask-invert-alpha-paint' : 'flat-plain-v2');
   return m;
 }
 

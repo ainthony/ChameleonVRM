@@ -96,11 +96,58 @@ camera.position.set(0, 1.35, 1.0);
 let camDist = 1.0;
 let vrm = null;
 let pivotY = 1.3; // the avatar turns and tilts around its head height, not its feet
-
-// The avatar lives in a root group so user rotation/position never fights the
-// rotation three-vrm applies to the VRM scene itself.
 const avatarRoot = new THREE.Group();
 scene.add(avatarRoot);
+
+// Shared raycasting entry point for Texture Paint's direct 3D surface mode.
+// UV coordinates are returned in the same top-left pixel space as the UV guide.
+const surfaceRaycaster = new THREE.Raycaster();
+const surfacePointer = new THREE.Vector2();
+let surfacePaintModeActive = false;
+let visibleSurfaceMeshes = [];
+let surfaceMeshCacheDirty = true;
+function rebuildSurfaceMeshCache() {
+  visibleSurfaceMeshes = [];
+  if (avatarRoot) avatarRoot.traverse((object) => {
+    if (!object.isMesh || !object.geometry?.attributes?.uv) return;
+    for (let parent = object; parent; parent = parent.parent) if (parent.visible === false) return;
+    visibleSurfaceMeshes.push(object);
+  });
+  surfaceMeshCacheDirty = false;
+}
+function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) {
+  const materialSet = group?.materials instanceof Set ? group.materials : new Set(group?.materials ?? []);
+  if (!vrm || !materialSet.size || !avatarRoot) return null;
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height || clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
+  surfacePointer.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
+  surfaceRaycaster.setFromCamera(surfacePointer, camera);
+
+  // Cache the whole visible avatar mesh list. Traversing the complete VRM tree
+  // on every pointer sample was a major source of drawing latency. Refresh the
+  // cache when surface mode starts or the avatar is replaced.
+  if (surfaceMeshCacheDirty) rebuildSurfaceMeshCache();
+  const hits = surfaceRaycaster.intersectObjects(visibleSurfaceMeshes, false);
+  for (const hit of hits) {
+    const materialList = Array.isArray(hit.object.material) ? hit.object.material : [hit.object.material];
+    const materialIndex = Number(hit.face?.materialIndex ?? 0);
+    const material = materialList[materialIndex] ?? materialList[0];
+    // The first visible surface is authoritative. If it belongs to another
+    // texture group, do not skip it and accidentally paint through the model.
+    if (!materialSet.has(material) || !hit.uv) return null;
+    return {
+      x: Math.max(0, Math.min(textureWidth - 1, hit.uv.x * textureWidth)),
+      y: Math.max(0, Math.min(textureHeight - 1, hit.uv.y * textureHeight)),
+      uv: { x: hit.uv.x, y: hit.uv.y },
+      meshUuid: hit.object.uuid,
+      faceIndex: hit.faceIndex,
+    };
+  }
+  return null;
+}
+
+// The avatar lives in avatarRoot so user rotation/position never fights the
+// rotation three-vrm applies to the VRM scene itself.
 
 const setBackground = (hex, clear = false) => {
   scene.background = clear ? null : new THREE.Color(hex);
@@ -217,7 +264,7 @@ function resetView() {
   persist();
 }
 $('reset-view').addEventListener('click', resetView);
-canvas.addEventListener('dblclick', resetView);
+canvas.addEventListener('dblclick', (event) => { if (!surfacePaintModeActive) resetView(event); });
 
 // World units per screen pixel at the avatar's distance.
 function worldPerPixel() {
@@ -234,13 +281,24 @@ function pan(dx, dy) {
 // Mouse: right-drag or Shift-drag moves, wheel zooms.
 const pointers = new Map();
 let pinch = null;
+function setSurfacePaintModeActive(active) {
+  surfacePaintModeActive = !!active;
+  if (surfacePaintModeActive) rebuildSurfaceMeshCache();
+  // Clear any in-progress orbit gesture before handing pointer input to the
+  // Texture Paint editor. All identifiers exist before this callback is used.
+  pointers.clear();
+  pinch = null;
+  canvas.style.cursor = surfacePaintModeActive ? 'none' : '';
+}
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('pointerdown', (e) => {
+  if (surfacePaintModeActive) return;
   canvas.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   pinch = null;
 });
 canvas.addEventListener('pointermove', (e) => {
+  if (surfacePaintModeActive) return;
   const p = pointers.get(e.pointerId);
   if (!p) return;
   const dx = e.clientX - p.x;
@@ -341,12 +399,15 @@ async function showAvatar(file, item) {
     const next = await loadVRM(urlFor(file));
     if (vrm) {
       avatarRoot.remove(vrm.scene);
+      surfaceMeshCacheDirty = true;
       props.release();
       disposeVRM(vrm);
     }
     vrm = next;
     applyFlatShading(vrm);
     avatarRoot.add(vrm.scene);
+    surfaceMeshCacheDirty = true;
+    if (surfacePaintModeActive) rebuildSurfaceMeshCache();
     $('hint').hidden = true;
     // Re-applies this model's saved choices; an example's preset is applied only the first time it is opened.
     const texturesReady = textures
@@ -896,7 +957,10 @@ initTexturePanel({
   },
   onResetPosition: resetVectorPreviewPosition,
   onTPose: setVectorPreviewTPose,
-  paintContext: { THREE, renderer, camera },
+  getAnimationsPaused: () => animsFrozen,
+  onToggleAnimations: (paused) => setAnimationsFrozen(paused),
+  onSurfacePaintModeChange: setSurfacePaintModeActive,
+  surfaceRaycast: raycastSurfaceUv,
 });
 
 // --------------------------------------------------------------- camera ----
@@ -1253,16 +1317,18 @@ function pauseVideos(pause) {
   }
 }
 const freezeBtn = $('btn-freeze');
-freezeBtn.addEventListener('click', () => {
-  animsFrozen = !animsFrozen;
+function setAnimationsFrozen(paused, { notify = true } = {}) {
+  animsFrozen = !!paused;
   freezeBtn.setAttribute('aria-pressed', String(animsFrozen));
   freezeBtn.dataset.icon = animsFrozen ? 'play' : 'pause';
   freezeBtn.title = animsFrozen ? 'Resume animations' : 'Stop all moving textures and props (use it if the model slows down)';
   freezeBtn.setAttribute('aria-label', freezeBtn.title);
   hydrateIcons();
-  if (!animsFrozen) pauseVideos(false);
-  toast(animsFrozen ? 'Animations stopped.' : 'Animations running.');
-});
+  pauseVideos(animsFrozen);
+  window.dispatchEvent(new CustomEvent('chameleon-animation-state', { detail: { paused: animsFrozen } }));
+  if (notify) toast(animsFrozen ? 'Animations stopped.' : 'Animations running.');
+}
+freezeBtn.addEventListener('click', () => setAnimationsFrozen(!animsFrozen));
 
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.1);

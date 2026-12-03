@@ -25,7 +25,7 @@ function h(tag, props = {}, ...kids) {
  * The left-hand texture panel: one row per texture on the model, each with
  * Hide, Replace and Effect (spray / follow-UV layer + mask) controls.
  */
-export function initTexturePanel({ list, filter, count, showAllBtn, manager, toast, previewCanvas = null, resizePreview = () => {}, getBase = () => 'avatar', texturesPanel = document.querySelector('#panel-textures'), getCameraState = () => false, onToggleCamera = async () => {}, onResetPosition = () => {}, onTPose = () => {}, paintContext = null }) {
+export function initTexturePanel({ list, filter, count, showAllBtn, manager, toast, previewCanvas = null, resizePreview = () => {}, getBase = () => 'avatar', texturesPanel = document.querySelector('#panel-textures'), getCameraState = () => false, onToggleCamera = async () => {}, onResetPosition = () => {}, onTPose = () => {}, getAnimationsPaused = () => false, onToggleAnimations = () => {}, onSurfacePaintModeChange = () => {}, surfaceRaycast = null }) {
   let activeVectorEditor = null;
   let vectorEditorSession = false;
   let restoreTexturePanelHidden = true;
@@ -42,8 +42,9 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
       swappingVectorEditor = false;
     }
     const editor = openVectorEditor({
-      group: g, manager, toast, previewCanvas, resizePreview, texturesPanel, paintContext,
+      group: g, manager, toast, previewCanvas, resizePreview, texturesPanel,
       getCameraState, onToggleCamera, onResetPosition, onTPose,
+      getAnimationsPaused, onToggleAnimations, onSurfacePaintModeChange, surfaceRaycast,
       startInMaskMode: !!options.startInMaskMode,
       maskTargetLayer: options.maskTargetLayer ?? null,
       onSwitchTexture: (nextGroup, nextOptions) => launchVectorEditor(nextGroup, nextOptions),
@@ -203,6 +204,9 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
       opacityRow(g, 'effect', !l.layer, l),
       speedRow(g, 'layer', l.layer, l),
       fileRow(g, 'Mask', l.mask, 'mask', l),
+      h('label', { class: 'sw mask-invert-toggle', title: 'Reverse the mask: black reveals the effect and white hides it.' },
+        h('input', { type: 'checkbox', checked: !!l.maskInverted, disabled: !l.mask && !l.maskPaintTexture && !l.maskBase && !hasPaint(l.maskPaintData), onchange: (ev) => manager.setMaskInverted(g, ev.target.checked, l) }),
+        'Invert mask'),
       h('button', { type: 'button', class: 'draw-mask-btn', disabled: !l.layer, title: l.layer ? `Paint an editable UV mask for Follow UV layer ${i + 1}` : 'Add an effect texture before drawing its mask', onclick: () => {
         if (l.mask?.animated && !l.maskPaintTexture && !window.confirm('This mask is animated. Entering Draw Mask captures its current frame for editable painting, so the painted result will be static. The original animated source is preserved and can be restored with Clear mask artwork. Continue?')) return;
         launchVectorEditor(g, { startInMaskMode: true, maskTargetLayer: l });
