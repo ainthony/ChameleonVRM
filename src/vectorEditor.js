@@ -152,7 +152,8 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   let surfacePointerScreen = null;
   let surfaceOverlayCanvas = null;
   let surfaceOverlayObserver = null;
-  let surfacePreviewTimer = null;
+  let surfaceOverlayFrameId = null;
+  let surfacePreviewFrameId = null;
   let surfaceCanvasDrawTimer = null;
   let surfacePreviewPendingDraft = false;
   const surfaceEventCoords = new WeakMap();
@@ -219,8 +220,9 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       maskPaintData = copyPaintData(data);
       refreshMaskOutput(true);
     } else persistCurrentTarget(true);
-    if (surfacePreviewTimer != null) { clearTimeout(surfacePreviewTimer); surfacePreviewTimer = null; }
+    if (surfacePreviewFrameId != null) { cancelAnimationFrame(surfacePreviewFrameId); surfacePreviewFrameId = null; }
     if (surfaceCanvasDrawTimer != null) { clearTimeout(surfaceCanvasDrawTimer); surfaceCanvasDrawTimer = null; }
+    stopSurfaceOverlayLoop();
     if (surfacePaintMode) { surfacePaintMode = false; onSurfacePaintModeChange(false); if (previewCanvas) previewCanvas.style.cursor = ''; }
     onSurfacePreviewEnd(g);
     surfaceOverlayObserver?.disconnect(); surfaceOverlayObserver = null;
@@ -295,6 +297,12 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     surfacePaintBtn.textContent = surfacePaintMode ? '3D Paint: On' : 'Paint on Model';
     surfacePaintBtn.title = surfacePaintMode ? 'Turn off direct 3D surface painting and return to the UV canvas' : 'Draw directly on the 3D avatar; artwork is stored in UV space and remains editable';
     if (!surfacePaintMode && surfacePointerId != null) { pointerUp(); surfacePointerId = null; surfaceNeedsNewSegment = false; }
+    if (surfacePaintMode) startSurfaceOverlayLoop();
+    else {
+      stopSurfaceOverlayLoop();
+      if (!maskMode) persistCurrentTarget(true);
+      onSurfacePreviewEnd(g, { keepTexture: false });
+    }
     onSurfacePaintModeChange(surfacePaintMode);
     if (previewCanvas) previewCanvas.style.cursor = surfacePaintMode ? 'none' : '';
     status.textContent = surfacePaintMode
@@ -1009,12 +1017,20 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     undoBtn.disabled = undoIndex <= 0;
     redoBtn.disabled = undoIndex >= undoStack.length - 1;
   }
-  function commit({ history = true } = {}) {
-    if (surfacePreviewTimer != null) { clearTimeout(surfacePreviewTimer); surfacePreviewTimer = null; surfacePreviewPendingDraft = false; }
+  function commit({ history = true, deferSurfaceRaster = false } = {}) {
+    if (surfacePreviewFrameId != null) { cancelAnimationFrame(surfacePreviewFrameId); surfacePreviewFrameId = null; surfacePreviewPendingDraft = false; }
     data = normalizePaintData(data);
     if (history) pushHistory();
     if (maskMode) { maskPaintData = copyPaintData(data); refreshMaskOutput(true); }
-    else persistCurrentTarget(true);
+    else if (deferSurfaceRaster && surfacePaintMode) {
+      // The persistent GPU render target already contains these brush dabs.
+      // Save the editable document without rebuilding a full CanvasTexture.
+      persistCurrentTarget(false);
+      onSurfacePreviewEnd(g, { keepTexture: true });
+    } else {
+      persistCurrentTarget(true);
+      if (surfacePaintMode) onSurfacePreviewEnd(g, { keepTexture: false });
+    }
     renderLayers();
   }
   function undo() {
@@ -1479,13 +1495,13 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
         const projected = point.surfaceAnchor && surfaceProject ? surfaceProject(point.surfaceAnchor) : null;
         const projectedIn = point.surfaceInAnchor && surfaceProject ? surfaceProject(point.surfaceInAnchor) : null;
         const projectedOut = point.surfaceOutAnchor && surfaceProject ? surfaceProject(point.surfaceOutAnchor) : null;
-        const screen = projected || point.surfaceScreen;
+        const screen = point.surfaceAnchor ? projected : point.surfaceScreen;
         if (!screen) return null;
         return {
           ...point,
           screen: { x: screen.x * rect.width, y: screen.y * rect.height },
-          screenIn: projectedIn ? { x: projectedIn.x * rect.width, y: projectedIn.y * rect.height } : point.surfaceInScreen ? { x: point.surfaceInScreen.x * rect.width, y: point.surfaceInScreen.y * rect.height } : null,
-          screenOut: projectedOut ? { x: projectedOut.x * rect.width, y: projectedOut.y * rect.height } : point.surfaceOutScreen ? { x: point.surfaceOutScreen.x * rect.width, y: point.surfaceOutScreen.y * rect.height } : null,
+          screenIn: point.surfaceInAnchor ? (projectedIn ? { x: projectedIn.x * rect.width, y: projectedIn.y * rect.height } : null) : point.surfaceInScreen ? { x: point.surfaceInScreen.x * rect.width, y: point.surfaceInScreen.y * rect.height } : null,
+          screenOut: point.surfaceOutAnchor ? (projectedOut ? { x: projectedOut.x * rect.width, y: projectedOut.y * rect.height } : null) : point.surfaceOutScreen ? { x: point.surfaceOutScreen.x * rect.width, y: point.surfaceOutScreen.y * rect.height } : null,
         };
       }).filter(Boolean);
       if (pts.length) {
@@ -1543,6 +1559,20 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     }
     ctx.restore();
   }
+  function startSurfaceOverlayLoop() {
+    if (surfaceOverlayFrameId != null || !surfaceOverlayCanvas) return;
+    const tick = () => {
+      surfaceOverlayFrameId = null;
+      if (!surfacePaintMode || !surfaceOverlayCanvas) return;
+      drawSurfaceOverlay();
+      surfaceOverlayFrameId = requestAnimationFrame(tick);
+    };
+    surfaceOverlayFrameId = requestAnimationFrame(tick);
+  }
+  function stopSurfaceOverlayLoop() {
+    if (surfaceOverlayFrameId != null) cancelAnimationFrame(surfaceOverlayFrameId);
+    surfaceOverlayFrameId = null;
+  }
   function requestSurfaceEditorDraw() {
     if (!surfacePaintMode) { draw(); return; }
     drawSurfaceOverlay();
@@ -1590,13 +1620,13 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   function updateSurfacePaintPreview(includeDraft = false) {
     if (!surfacePaintMode) return;
     surfacePreviewPendingDraft ||= includeDraft;
-    if (surfacePreviewTimer != null) return;
-    // UV raycasts and geometry edits stay responsive; the full artwork raster
-    // is regenerated at most ~20 times/second using a 512px live preview.
-    surfacePreviewTimer = window.setTimeout(() => {
-      surfacePreviewTimer = null;
+    if (surfacePreviewFrameId != null) return;
+    // Coalesce vector edits to one texture update per display frame, not a
+    // 50ms timer. Brush strokes bypass this path and stay on the persistent GPU RT.
+    surfacePreviewFrameId = requestAnimationFrame(() => {
+      surfacePreviewFrameId = null;
       flushSurfacePaintPreview(surfacePreviewPendingDraft);
-    }, 50);
+    });
   }
 
   function drawSymmetryGuides(ctx) {
@@ -1917,7 +1947,10 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
       if (Math.abs(obj.w) > 2 && Math.abs(obj.h) > 2) { activeLayer(data).objects.push(obj); selectedId = obj.id; }
       draft = null; commit(); renderProperties(); return;
     }
-    if (kind === 'stroke' || kind === 'move' || kind === 'point' || kind === 'resize') commit();
+    if (kind === 'stroke' || kind === 'move' || kind === 'point' || kind === 'resize') {
+      const gpuBrushStroke = kind === 'stroke' && surfacePaintMode && tool === 'brush' && !maskMode;
+      commit({ deferSurfaceRaster: gpuBrushStroke });
+    }
   }
   canvas.addEventListener('pointerdown', pointerDown);
   canvas.addEventListener('pointermove', pointerMove);
@@ -1973,7 +2006,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
           if (tool === 'pen' && draft?.type === 'path') finishPath();
           else pointerUp();
           surfaceNeedsNewSegment = true;
-          onSurfacePreviewEnd(g);
+          // pointerUp/commit already flushed and selected whether to keep the GPU target.
         } else pointerUp();
       }
       lastSurfaceSample = null;
@@ -2010,9 +2043,6 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   function surfacePointerUp(ev) {
     if (surfacePointerId !== ev.pointerId) return;
     if (gesture) pointerUp();
-    // Commit the document stroke first, then detach the transient GPU overlay
-    // from this texture group so the completed stroke is not drawn twice.
-    onSurfacePreviewEnd(g);
     surfacePointerId = null;
     surfaceNeedsNewSegment = false;
     lastSurfaceSample = null;
