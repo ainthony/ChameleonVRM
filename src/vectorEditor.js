@@ -2027,7 +2027,7 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
   function surfacePointFromEvent(ev) {
     if (!surfaceRaycast || !previewCanvas) return null;
     const includeAnchor = tool === 'pen' || tool === 'select';
-    const includeWorld = tool === 'eraser';
+    const includeWorld = tool === 'eraser' || tool === 'brush';
     try { return surfaceRaycast(ev.clientX, ev.clientY, g, width, height, { includeAnchor, includeWorld }); }
     catch (err) { console.warn('[texture paint] surface raycast failed:', err); return null; }
   }
