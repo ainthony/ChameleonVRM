@@ -1216,6 +1216,10 @@ export function openVectorEditor({ group, manager, toast = () => {}, previewCanv
     point.in = { x: point.x - hx, y: point.y - hy };
     point.out = { x: point.x + hx, y: point.y + hy };
     point.smooth = true;
+    if (point.surfaceAnchor) {
+      point.surfaceInAnchor = surfaceAnchorAtUv(point.surfaceAnchor, point.in);
+      point.surfaceOutAnchor = surfaceAnchorAtUv(point.surfaceAnchor, point.out);
+    }
   }
   function smoothSelectedPoint() {
     const selected = selectedPathPoint();
