@@ -89,6 +89,78 @@ export class SurfacePaintGPU {
     this.points.renderOrder = 1000;
     this.points.visible = false;
     this.scene.add(this.points);
+    // A texture-space render target receives only new dabs as the pointer moves.
+    // This is the live paint actually sampled by the model shader; the world points
+    // object remains as a fallback/eraser cursor preview.
+    this.uvScene = new THREE.Scene();
+    this.uvCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+    this.uvCamera.position.z = 1;
+    this.uvPositions = new Float32Array(this.capacity * 3);
+    this.uvSizes = new Float32Array(this.capacity);
+    this.uvOpacities = new Float32Array(this.capacity);
+    this.uvGeometry = new THREE.BufferGeometry();
+    this.uvPositionAttribute = new THREE.BufferAttribute(this.uvPositions, 3).setUsage(THREE.DynamicDrawUsage);
+    this.uvSizeAttribute = new THREE.BufferAttribute(this.uvSizes, 1).setUsage(THREE.DynamicDrawUsage);
+    this.uvOpacityAttribute = new THREE.BufferAttribute(this.uvOpacities, 1).setUsage(THREE.DynamicDrawUsage);
+    this.uvGeometry.setAttribute('position', this.uvPositionAttribute);
+    this.uvGeometry.setAttribute('aSize', this.uvSizeAttribute);
+    this.uvGeometry.setAttribute('aOpacity', this.uvOpacityAttribute);
+    this.uvGeometry.setDrawRange(0, 0);
+    const uvUniforms = {
+      uColor: { value: new THREE.Color('#ffffff') },
+      uTip: { value: this.tipTexture },
+      uUseTip: { value: 0 },
+      uTipLumaMask: { value: 0 },
+      uTipColor: { value: 0 },
+      uHardness: { value: 0.72 },
+    };
+    this.uvMaterial = new THREE.ShaderMaterial({
+      uniforms: uvUniforms,
+      vertexShader: [
+        'attribute float aSize;',
+        'attribute float aOpacity;',
+        'varying float vOpacity;',
+        'void main() {',
+        '  gl_Position = vec4(position, 1.0);',
+        '  gl_PointSize = clamp(aSize, 1.0, 512.0);',
+        '  vOpacity = aOpacity;',
+        '}',
+      ].join('\\n'),
+      fragmentShader: [
+        'uniform vec3 uColor;',
+        'uniform sampler2D uTip;',
+        'uniform float uUseTip;',
+        'uniform float uTipLumaMask;',
+        'uniform float uTipColor;',
+        'uniform float uHardness;',
+        'varying float vOpacity;',
+        'void main() {',
+        '  vec2 uv = gl_PointCoord;',
+        '  vec2 q = uv * 2.0 - 1.0;',
+        '  float r = length(q);',
+        '  float soft = 1.0 - smoothstep(uHardness, 1.0, r);',
+        '  vec4 tip = texture2D(uTip, uv);',
+        '  float coverage = tip.a * mix(1.0, 1.0 - dot(tip.rgb, vec3(0.2126, 0.7152, 0.0722)), uTipLumaMask);',
+        '  float alpha = mix(soft, coverage, uUseTip) * vOpacity;',
+        '  if (alpha < 0.012) discard;',
+        '  vec3 color = mix(uColor, tip.rgb, uTipColor * uUseTip);',
+        '  gl_FragColor = vec4(color, alpha);',
+        '  #include <tonemapping_fragment>',
+        '  #include <colorspace_fragment>',
+        '}',
+      ].join('\\n'),
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+      toneMapped: false,
+    });
+    this.uvPoints = new THREE.Points(this.uvGeometry, this.uvMaterial);
+    this.uvPoints.frustumCulled = false;
+    this.uvScene.add(this.uvPoints);
+    this.uvRenderTarget = null;
+    this.previewScale = 1;
+    this.erase = false;
     this.count = 0;
     this.active = false;
     this.lastScreen = null;
@@ -102,8 +174,11 @@ export class SurfacePaintGPU {
     this.clear();
     this.active = true;
     this.points.visible = true;
+    this.erase = !!erase;
     this.material.uniforms.uColor.value.set(color);
     this.material.uniforms.uErasePreview.value = erase ? 1 : 0;
+    this.uvMaterial.uniforms.uColor.value.set(color);
+    this.uvMaterial.uniforms.uHardness.value = Math.max(0, Math.min(1, Number(brush.hardness ?? 0.72)));
     this.material.uniforms.uHardness.value = Math.max(0, Math.min(1, Number(brush.hardness ?? 0.72)));
     this.material.uniforms.uPixelRatio.value = Math.min(2, this.renderer.getPixelRatio());
     this.baseOpacity = Math.max(0, Math.min(1, Number(opacity)));
@@ -111,20 +186,61 @@ export class SurfacePaintGPU {
     // The committed UV renderer still uses the exact native Krita size.
     this.baseSize = Math.max(2, Math.min(72, Number(brush.size || 18) * 0.25));
     this.pressureSize = brush.pressureSize !== false;
+    this.pressureOpacity = !!brush.pressureOpacity || !!brush.pressureFlow;
+    this.nativeSize = Math.max(1, Number(brush.size || 18));
+    this.baseOpacity *= Math.max(0, Math.min(1, Number(brush.flow ?? 1)));
+    const textureWidth = Math.max(1, Number(brush.textureWidth || brush.width || 1024));
+    const textureHeight = Math.max(1, Number(brush.textureHeight || brush.height || 1024));
+    this.previewScale = Math.min(1, 2048 / Math.max(textureWidth, textureHeight));
+    const targetWidth = Math.max(1, Math.round(textureWidth * this.previewScale));
+    const targetHeight = Math.max(1, Math.round(textureHeight * this.previewScale));
+    if (!erase) {
+      if (!this.uvRenderTarget) {
+        this.uvRenderTarget = new THREE.WebGLRenderTarget(targetWidth, targetHeight, {
+          format: THREE.RGBAFormat,
+          type: THREE.UnsignedByteType,
+          minFilter: THREE.LinearFilter,
+          magFilter: THREE.LinearFilter,
+          depthBuffer: false,
+          stencilBuffer: false,
+          generateMipmaps: false,
+        });
+        this.uvRenderTarget.texture.colorSpace = THREE.SRGBColorSpace;
+        this.uvRenderTarget.texture.flipY = false;
+      } else if (this.uvRenderTarget.width !== targetWidth || this.uvRenderTarget.height !== targetHeight) {
+        this.uvRenderTarget.setSize(targetWidth, targetHeight);
+      }
+      const previousTarget = this.renderer.getRenderTarget();
+      const previousAutoClear = this.renderer.autoClear;
+      const previousClearColor = this.renderer.getClearColor(new THREE.Color()).clone();
+      const previousClearAlpha = this.renderer.getClearAlpha();
+      this.renderer.setRenderTarget(this.uvRenderTarget);
+      this.renderer.setClearColor(0x000000, 0);
+      this.renderer.clear(true, true, false);
+      this.renderer.setClearColor(previousClearColor, previousClearAlpha);
+      this.renderer.setRenderTarget(previousTarget);
+      this.renderer.autoClear = previousAutoClear;
+      this.uvPoints.visible = false;
+    }
+    this.uvFlushCount = 0;
     this.loadTip(brush.tipDataUrl || null, brush);
   }
 
   loadTip(src, brush = {}) {
     if (!src) {
       this.material.uniforms.uUseTip.value = 0;
+      this.uvMaterial.uniforms.uUseTip.value = 0;
       this.material.uniforms.uTipColor.value = 0;
+      this.uvMaterial.uniforms.uTipColor.value = 0;
       this.material.uniforms.uTipLumaMask.value = 0;
       return;
     }
     if (this.tipImage?.src === src && this.tipImage.complete) {
       this.material.uniforms.uTip.value = this.tipTexture;
+      this.uvMaterial.uniforms.uTip.value = this.tipTexture;
       this.material.uniforms.uTipColor.value = brush.preserveColor ? 1 : 0;
-      this.material.uniforms.uTipLumaMask.value = brush.colorAsMask === true || (!this.tipHasTransparency && !brush.preserveColor) ? 1 : 0;
+      this.uvMaterial.uniforms.uTipColor.value = brush.preserveColor ? 1 : 0;
+      this.uvMaterial.uniforms.uTipLumaMask.value = brush.colorAsMask === true || (!this.tipHasTransparency && !brush.preserveColor) ? 1 : 0;
       this.material.uniforms.uUseTip.value = 1;
       return;
     }
@@ -135,6 +251,7 @@ export class SurfacePaintGPU {
       this.tipTexture.needsUpdate = true;
       this.material.uniforms.uTip.value = this.tipTexture;
       this.material.uniforms.uTipColor.value = brush.preserveColor ? 1 : 0;
+      this.uvMaterial.uniforms.uTipColor.value = brush.preserveColor ? 1 : 0;
       try {
         const probe = document.createElement('canvas');
         probe.width = 32; probe.height = 32;
@@ -146,9 +263,11 @@ export class SurfacePaintGPU {
         this.tipHasTransparency = hasTransparency;
         const useLuminance = brush.colorAsMask === true || (!hasTransparency && !brush.preserveColor);
         this.material.uniforms.uTipLumaMask.value = useLuminance ? 1 : 0;
+        this.uvMaterial.uniforms.uTipLumaMask.value = useLuminance ? 1 : 0;
       } catch {
         this.tipHasTransparency = true;
         this.material.uniforms.uTipLumaMask.value = brush.colorAsMask ? 1 : 0;
+        this.uvMaterial.uniforms.uTipLumaMask.value = brush.colorAsMask ? 1 : 0;
       }
       this.material.uniforms.uUseTip.value = 1;
     };
@@ -206,6 +325,23 @@ export class SurfacePaintGPU {
       const press = Math.max(0.05, Math.min(1, p0 + (p1 - p0) * t));
       this.sizes[i] = this.baseSize * (this.pressureSize ? (0.18 + press * 0.82) : 1);
       this.opacities[i] = this.baseOpacity;
+      const uv = previous && sameSurfaceTriangle && sample.uv && previous.uv
+        ? { x: lerp(previous.uv.x, sample.uv.x), y: lerp(previous.uv.y, sample.uv.y) }
+        : sample.uv;
+      if (uv) {
+        this.uvPositions[i * 3] = uv.x * 2 - 1;
+        this.uvPositions[i * 3 + 1] = uv.y * 2 - 1;
+        this.uvPositions[i * 3 + 2] = 0;
+        const textureSize = this.nativeSize * this.previewScale;
+        this.uvSizes[i] = textureSize * (this.pressureSize ? (0.18 + press * 0.82) : 1);
+        this.uvOpacities[i] = this.baseOpacity * (this.pressureOpacity ? press : 1);
+      } else {
+        this.uvPositions[i * 3] = 100;
+        this.uvPositions[i * 3 + 1] = 100;
+        this.uvPositions[i * 3 + 2] = 0;
+        this.uvSizes[i] = 0;
+        this.uvOpacities[i] = 0;
+      }
     }
     const uploaded = this.count - start;
     if (uploaded > 0) {
@@ -222,6 +358,7 @@ export class SurfacePaintGPU {
       this.opacityAttribute.needsUpdate = true;
       this.forceFullUpload = false;
       this.geometry.setDrawRange(0, this.count);
+      if (!this.erase && this.uvRenderTarget) this.flushUvPaint(start, uploaded);
     }
     this.lastScreen = sample.screen || this.lastScreen;
     this.lastSample = {
@@ -229,9 +366,40 @@ export class SurfacePaintGPU {
       normal: { ...(sample.normal || { x: 0, y: 0, z: 1 }) },
       screen: sample.screen ? { ...sample.screen } : null,
       pressure,
+      uv: sample.uv ? { ...sample.uv } : null,
       surfaceAnchor: sample.surfaceAnchor || null,
     };
   }
+  flushUvPaint(start, count) {
+    if (!this.uvRenderTarget || !count) return;
+    this.uvPositionAttribute.clearUpdateRanges();
+    this.uvSizeAttribute.clearUpdateRanges();
+    this.uvOpacityAttribute.clearUpdateRanges();
+    if (this.forceFullUpload) {
+      // Buffer rollover shifts old points, so refresh the retained prefix too.
+      this.uvPositionAttribute.needsUpdate = true;
+      this.uvSizeAttribute.needsUpdate = true;
+      this.uvOpacityAttribute.needsUpdate = true;
+    } else {
+      this.uvPositionAttribute.addUpdateRange(start * 3, count * 3);
+      this.uvSizeAttribute.addUpdateRange(start, count);
+      this.uvOpacityAttribute.addUpdateRange(start, count);
+      this.uvPositionAttribute.needsUpdate = true;
+      this.uvSizeAttribute.needsUpdate = true;
+      this.uvOpacityAttribute.needsUpdate = true;
+    }
+    this.uvGeometry.setDrawRange(start, count);
+    const previousTarget = this.renderer.getRenderTarget();
+    const previousAutoClear = this.renderer.autoClear;
+    this.renderer.setRenderTarget(this.uvRenderTarget);
+    this.renderer.autoClear = false;
+    this.renderer.render(this.uvScene, this.uvCamera);
+    this.renderer.setRenderTarget(previousTarget);
+    this.renderer.autoClear = previousAutoClear;
+    this.uvGeometry.setDrawRange(0, 0);
+    this.uvFlushCount = this.count;
+  }
+
   flushCapacity() {
     // Retain the newest half if an exceptionally long stroke exceeds the dynamic buffer.
     const keep = Math.floor(this.capacity / 2);
@@ -239,6 +407,9 @@ export class SurfacePaintGPU {
     this.positions.copyWithin(0, offset * 3, this.count * 3);
     this.sizes.copyWithin(0, offset, this.count);
     this.opacities.copyWithin(0, offset, this.count);
+    this.uvPositions.copyWithin(0, offset * 3, this.count * 3);
+    this.uvSizes.copyWithin(0, offset, this.count);
+    this.uvOpacities.copyWithin(0, offset, this.count);
     this.count = keep;
     // The retained half moved to index zero, so the next render must refresh all three buffers.
     this.forceFullUpload = true;
@@ -247,7 +418,9 @@ export class SurfacePaintGPU {
   end() {
     this.active = false;
     this.points.visible = false;
+    this.uvPoints.visible = false;
     this.geometry.setDrawRange(0, 0);
+    this.uvGeometry.setDrawRange(0, 0);
     this.count = 0;
     this.lastScreen = null;
     this.lastSample = null;
@@ -266,8 +439,12 @@ export class SurfacePaintGPU {
 
   dispose() {
     this.scene.remove(this.points);
+    this.uvScene.remove(this.uvPoints);
     this.geometry.dispose();
+    this.uvGeometry.dispose();
     this.material.dispose();
+    this.uvMaterial.dispose();
+    this.uvRenderTarget?.dispose();
     this.tipTexture.dispose();
   }
 }
