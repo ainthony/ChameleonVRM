@@ -124,7 +124,7 @@ export class SurfacePaintGPU {
         'attribute float aOpacity;',
         'varying float vOpacity;',
         'void main() {',
-        '  gl_Position = vec4(position, 1.0);',
+        '  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);',
         '  gl_PointSize = clamp(aSize, 1.0, 512.0);',
         '  vOpacity = aOpacity;',
         '}',
@@ -431,6 +431,10 @@ export class SurfacePaintGPU {
         this.geometry.setDrawRange(0, this.count);
       } else if (this.uvRenderTarget) {
         this.scheduleUvFlush(start, uploaded);
+        // Pointer events are already coalesced to a display frame by the editor.
+        // Flush here so the target is populated before the next avatar render,
+        // instead of relying solely on a later render-loop callback.
+        this.flushPendingUvPaint();
       }
     }
     this.lastScreen = sample.screen || this.lastScreen;
