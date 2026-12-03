@@ -116,6 +116,7 @@ let visibleSurfaceMeshes = [];
 let surfaceMeshByUuid = new Map();
 let surfaceMeshByKey = new Map();
 let surfaceMeshKeyCache = new WeakMap();
+const surfaceProjectionFrameCache = new WeakMap();
 function surfaceMeshKey(object) {
   const cached = surfaceMeshKeyCache.get(object);
   if (cached) return cached;
@@ -288,6 +289,13 @@ function projectSurfaceAnchor(anchor) {
   if (!object?.geometry?.attributes?.position) return null;
   object.updateWorldMatrix(true, false);
   camera.updateWorldMatrix(true, false);
+  if (object.skeleton) {
+    const poseFrame = Math.floor(performance.now() / 8);
+    if (surfaceProjectionFrameCache.get(object) !== poseFrame) {
+      object.skeleton.update();
+      surfaceProjectionFrameCache.set(object, poseFrame);
+    }
+  }
   const vertices = anchor.vertices;
   const bary = anchor.barycentric;
   const position = new THREE.Vector3();
