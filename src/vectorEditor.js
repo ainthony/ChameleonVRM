@@ -98,7 +98,7 @@ function pointIn(point, rect, padding = 0) {
 }
 
 /** UV editor for a single texture group. Artwork stays in UV/image pixel space and is saved per avatar. */
-export function openVectorEditor({ group, manager, toast = () => {}, previewCanvas = null, resizePreview = () => {}, texturesPanel = null, onClose = () => {}, onSwitchTexture = () => {}, getCameraState = () => false, onToggleCamera = async () => {}, onResetPosition = () => {}, onTPose = () => {}, getAnimationsPaused = () => false, onToggleAnimations = () => {}, onSurfacePaintModeChange = () => {}, surfaceRaycast = null, startInMaskMode = false, maskTargetLayer: initialMaskTargetLayer = null }) {
+export function openVectorEditor({ group, manager, toast = () => {}, previewCanvas = null, resizePreview = () => {}, texturesPanel = null, onClose = () => {}, onSwitchTexture = () => {}, getCameraState = () => false, onToggleCamera = async () => {}, onResetPosition = () => {}, onTPose = () => {}, getAnimationsPaused = () => false, onToggleAnimations = () => {}, onSurfacePaintModeChange = () => {}, surfaceRaycast = null, surfaceProject = null, onSurfacePreviewStart = () => {}, onSurfacePreview = () => {}, onSurfacePreviewEnd = () => {}, startInMaskMode = false, maskTargetLayer: initialMaskTargetLayer = null }) {
   const g = group;
   // Texture Paint has three non-destructive document targets: the overlay, the
   // original/base image, and the replacement image. The two source images are
