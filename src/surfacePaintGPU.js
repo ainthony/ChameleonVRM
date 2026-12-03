@@ -35,6 +35,8 @@ export class SurfacePaintGPU {
         uPixelRatio: { value: Math.min(2, renderer.getPixelRatio()) },
         uTip: { value: this.tipTexture },
         uUseTip: { value: 0 },
+        uTipLumaMask: { value: 0 },
+        uTipColor: { value: 0 },
         uHardness: { value: 0.72 },
         uErasePreview: { value: 0 },
       },
@@ -54,6 +56,8 @@ export class SurfacePaintGPU {
         uniform vec3 uColor;
         uniform sampler2D uTip;
         uniform float uUseTip;
+        uniform float uTipLumaMask;
+        uniform float uTipColor;
         uniform float uHardness;
         uniform float uErasePreview;
         varying float vOpacity;
@@ -62,10 +66,13 @@ export class SurfacePaintGPU {
           vec2 q = uv * 2.0 - 1.0;
           float r = length(q);
           float soft = 1.0 - smoothstep(uHardness, 1.0, r);
-          float tipAlpha = mix(soft, texture2D(uTip, uv).a, uUseTip);
+          vec4 tip = texture2D(uTip, uv);
+          float tipCoverage = tip.a * mix(1.0, 1.0 - dot(tip.rgb, vec3(0.2126, 0.7152, 0.0722)), uTipLumaMask);
+          float tipAlpha = mix(soft, tipCoverage, uUseTip);
           float alpha = tipAlpha * vOpacity * (uErasePreview > 0.5 ? 0.28 : 1.0);
           if (alpha < 0.012) discard;
-          vec3 color = uErasePreview > 0.5 ? vec3(1.0, 0.24, 0.24) : uColor;
+          vec3 brushColor = mix(uColor, tip.rgb, uTipColor * uUseTip);
+          vec3 color = uErasePreview > 0.5 ? vec3(1.0, 0.24, 0.24) : brushColor;
           gl_FragColor = vec4(color, alpha);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
@@ -103,16 +110,18 @@ export class SurfacePaintGPU {
     // The committed UV renderer still uses the exact native Krita size.
     this.baseSize = Math.max(2, Math.min(72, Number(brush.size || 18) * 0.25));
     this.pressureSize = brush.pressureSize !== false;
-    this.loadTip(brush.tipDataUrl || null);
+    this.loadTip(brush.tipDataUrl || null, brush);
   }
 
-  loadTip(src) {
+  loadTip(src, brush = {}) {
     if (!src) {
       this.material.uniforms.uUseTip.value = 0;
       return;
     }
     if (this.tipImage?.src === src && this.tipImage.complete) {
       this.material.uniforms.uTip.value = this.tipTexture;
+      this.material.uniforms.uTipColor.value = brush.preserveColor ? 1 : 0;
+      this.material.uniforms.uTipLumaMask.value = brush.colorAsMask ? 1 : 0;
       this.material.uniforms.uUseTip.value = 1;
       return;
     }
@@ -122,6 +131,20 @@ export class SurfacePaintGPU {
       this.tipTexture.image = image;
       this.tipTexture.needsUpdate = true;
       this.material.uniforms.uTip.value = this.tipTexture;
+      this.material.uniforms.uTipColor.value = brush.preserveColor ? 1 : 0;
+      try {
+        const probe = document.createElement('canvas');
+        probe.width = 32; probe.height = 32;
+        const context = probe.getContext('2d', { willReadFrequently: true });
+        context.drawImage(image, 0, 0, 32, 32);
+        const pixels = context.getImageData(0, 0, 32, 32).data;
+        let hasTransparency = false;
+        for (let i = 3; i < pixels.length; i += 4) if (pixels[i] < 250) { hasTransparency = true; break; }
+        const useLuminance = brush.colorAsMask === true || (!hasTransparency && !brush.preserveColor);
+        this.material.uniforms.uTipLumaMask.value = useLuminance ? 1 : 0;
+      } catch {
+        this.material.uniforms.uTipLumaMask.value = brush.colorAsMask ? 1 : 0;
+      }
       this.material.uniforms.uUseTip.value = 1;
     };
     image.onerror = () => { this.material.uniforms.uUseTip.value = 0; };
@@ -139,7 +162,14 @@ export class SurfacePaintGPU {
         )
       : 0;
     const spacing = Math.max(1.5, Math.min(8, this.baseSize * 0.12));
-    const steps = previous && screenDistance > spacing
+    const sameSurfaceTriangle = !!(
+      previous?.surfaceAnchor && sample.surfaceAnchor
+      && previous.surfaceAnchor.meshUuid === sample.surfaceAnchor.meshUuid
+      && previous.surfaceAnchor.faceIndex === sample.surfaceAnchor.faceIndex
+    );
+    // Only interpolate in world space within one triangle; cross-triangle chords
+    // can cut through a curved mesh and be hidden by the surface depth test.
+    const steps = previous && sameSurfaceTriangle && screenDistance > spacing
       ? Math.min(32, Math.ceil(screenDistance / spacing))
       : 1;
     if (this.count + steps > this.capacity) this.flushCapacity();
@@ -194,6 +224,7 @@ export class SurfacePaintGPU {
       normal: { ...(sample.normal || { x: 0, y: 0, z: 1 }) },
       screen: sample.screen ? { ...sample.screen } : null,
       pressure,
+      surfaceAnchor: sample.surfaceAnchor || null,
     };
   }
   flushCapacity() {
