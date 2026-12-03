@@ -332,6 +332,7 @@ const pointers = new Map();
 let pinch = null;
 function setSurfacePaintModeActive(active) {
   surfacePaintModeActive = !!active;
+  if (!surfacePaintModeActive) surfacePaintGPU.end();
   if (surfacePaintModeActive) rebuildSurfaceMeshCache();
   // Clear any in-progress orbit gesture before handing pointer input to the
   // Texture Paint editor. All identifiers exist before this callback is used.
