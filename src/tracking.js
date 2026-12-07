@@ -9,23 +9,17 @@ import {
 } from '@mediapipe/tasks-vision';
 
 const HOSTED = 'https://storage.googleapis.com/mediapipe-models';
-// Resolve static assets against Vite's configured base path. Relative './...' URLs can
-// break when the app is hosted below a sub-path or opened from a nested route.
-const APP_BASE = new URL(import.meta.env.BASE_URL || '/', document.baseURI);
-const appAsset = (path) => new URL(path.replace(/^\//, ''), APP_BASE).href;
-const TASKS_VISION_VERSION = '0.10.35';
-const WASM_CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${TASKS_VISION_VERSION}/wasm`;
 const MODELS = {
   face: {
-    local: appAsset('models/face_landmarker.task'),
+    local: './models/face_landmarker.task',
     hosted: `${HOSTED}/face_landmarker/face_landmarker/float16/1/face_landmarker.task`,
   },
   pose: {
-    local: appAsset('models/pose_landmarker_lite.task'),
+    local: './models/pose_landmarker_lite.task',
     hosted: `${HOSTED}/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task`,
   },
   hand: {
-    local: appAsset('models/hand_landmarker.task'),
+    local: './models/hand_landmarker.task',
     hosted: `${HOSTED}/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`,
   },
 };
@@ -42,6 +36,7 @@ export const settings = {
   headDamp: 0.7,     // how much head rotation reaches the neck
   smoothing: 0.45,   // higher = snappier, lower = smoother
   eyeGain: 2,        // how far the eyes travel for a given pupil movement (webcam pupils barely move)
+  trackView: false,  // draw the tracked landmarks (no camera picture) in a corner box; never part of picture-in-picture
   mouthBlend: true,  // mouth from MediaPipe's face blendshapes (jawOpen, mouthFunnel ...) instead of landmark ratios
   handWorld: true,   // fingers from MediaPipe's metric (world) hand landmarks instead of the stretched image ones
   mouthMax: 1,       // overall cap on the A/I/U/E/O shapes (1 = full), so wide mouths don't poke through the mesh
@@ -123,10 +118,9 @@ async function createTask(Task, fileset, key, extra = {}) {
       return task;
     } catch (err) {
       lastError = err;
-      console.warn(`[tracking] ${key} model attempt failed (${delegate}, ${path})`, err);
     }
   }
-  throw new Error(`Could not load the ${key} tracking model. Check the local /models files or allow access to Google's MediaPipe model host. Last error: ${lastError?.message ?? 'unknown error'}`, { cause: lastError });
+  throw lastError ?? new Error(`Could not start ${key} tracking.`);
 }
 
 // ---------------------------------------------------------------------------
@@ -163,23 +157,7 @@ export function vowelsFromBlend(m) {
 
 export class Tracker {
   static async create() {
-    let fileset;
-    let runtimeError;
-    // Use the self-hosted WASM first. If an incomplete install or stale public copy
-    // prevents it from loading, retry with the matching official MediaPipe runtime.
-    for (const wasmRoot of [appAsset('mediapipe/wasm/'), WASM_CDN]) {
-      try {
-        fileset = await FilesetResolver.forVisionTasks(wasmRoot);
-        console.info(`[tracking] MediaPipe runtime ready (${wasmRoot})`);
-        break;
-      } catch (err) {
-        runtimeError = err;
-        console.warn(`[tracking] MediaPipe runtime failed (${wasmRoot})`, err);
-      }
-    }
-    if (!fileset) {
-      throw new Error(`MediaPipe runtime could not load. Check public/mediapipe/wasm or allow access to jsDelivr. Last error: ${runtimeError?.message ?? 'unknown error'}`, { cause: runtimeError });
-    }
+    const fileset = await FilesetResolver.forVisionTasks('./mediapipe/wasm');
     const face = await createTask(FaceLandmarker, fileset, 'face', {
       numFaces: 1,
       outputFaceBlendshapes: settings.expressions || settings.mouthBlend, // emotions and the mouth use them
@@ -252,6 +230,8 @@ export class Tracker {
         const fl = res.faceLandmarks?.[0];
         const allCats = res.faceBlendshapes?.[0]?.categories;
         if (fl) {
+          this.facePts = fl;
+          this.facePtsAt = ts;
           const rig = Kalidokit.Face.solve(fl, { runtime: 'mediapipe', video, smoothBlink: true });
           if (rig) {
             rig.eye = Kalidokit.Face.stabilizeBlink(rig.eye, rig.head.y);
@@ -536,18 +516,18 @@ function usesEyeBones(vrm) {
   return bone && !!(vrm.humanoid?.getNormalizedBoneNode('leftEye') || vrm.humanoid?.getNormalizedBoneNode('rightEye'));
 }
 
-export function relaxFace(vrm, t = 0.05) {
+export function relaxFace(vrm) {
   if (!vrm) return;
-  relaxBone(vrm, 'neck', t);
-  relaxBone(vrm, 'head', t);
+  relaxBone(vrm, 'neck', 0.05);
+  relaxBone(vrm, 'head', 0.05);
   if (usesEyeBones(vrm)) {
-    vrm.lookAt.yaw = lerp(vrm.lookAt.yaw, 0, t);
-    vrm.lookAt.pitch = lerp(vrm.lookAt.pitch, 0, t);
+    vrm.lookAt.yaw = lerp(vrm.lookAt.yaw, 0, 0.1);
+    vrm.lookAt.pitch = lerp(vrm.lookAt.pitch, 0, 0.1);
   }
   const em = vrm.expressionManager;
   for (const w of ['lookUp', 'lookDown', 'lookLeft', 'lookRight']) {
     const n = em && lookName(em, w);
-    if (n) em.setValue(n, lerp(em.getValue(n) ?? 0, 0, t));
+    if (n) em.setValue(n, lerp(em.getValue(n) ?? 0, 0, 0.1));
   }
 }
 
@@ -679,41 +659,6 @@ export function relaxHands(vrm, t = 0.15) {
     for (const f of FINGERS) for (const s of SEGMENTS) relaxBone(vrm, boneFor(`${side}${f}${s}`), t);
     for (const s of SEGMENTS) relaxBone(vrm, boneFor(`${side}Thumb${THUMB[s]}`), t);
   }
-}
-
-/** Snap all webcam-driven bones and expression channels to the app's neutral resting pose. */
-export function resetTrackedPose(vrm) {
-  if (!vrm) return;
-  restBody(vrm, 1);
-  relaxFace(vrm, 1);
-  relaxHands(vrm, 1);
-  const em = vrm.expressionManager;
-  if (em) {
-    for (const key of EMOTIONS) {
-      emo[key] = 0;
-      emoTarget[key] = 0;
-      if (em.getExpression(key)) em.setValue(key, 0);
-    }
-    for (const key of ['aa', 'ih', 'ou', 'ee', 'oh', 'blink', 'blinkLeft', 'blinkRight', 'lookUp', 'lookDown', 'lookLeft', 'lookRight']) {
-      const name = key.startsWith('look') ? lookName(em, key) : key;
-      if (name && em.getExpression(name)) em.setValue(name, 0);
-    }
-  }
-  if (vrm.lookAt) { vrm.lookAt.yaw = 0; vrm.lookAt.pitch = 0; }
-  lastBlendAt = -1;
-}
-
-/** Put the humanoid into a neutral, level-armed T-pose and clear tracked expressions. */
-export function setTrackedTPose(vrm) {
-  if (!vrm) return;
-  resetTrackedPose(vrm);
-  // restBody deliberately rotates upper arms down (±1.2 rad). Identity normalized
-  // rotations restore the neutral horizontal arm line used by the VRM rest/T-pose.
-  for (const name of ['leftUpperArm', 'rightUpperArm', 'leftLowerArm', 'rightLowerArm', 'leftHand', 'rightHand']) {
-    const bone = vrm.humanoid?.getNormalizedBoneNode(name);
-    if (bone) bone.quaternion.identity();
-  }
-  vrm.scene?.updateMatrixWorld?.(true);
 }
 
 // ---------------------------------------------------------------------------

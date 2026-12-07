@@ -132,24 +132,9 @@ export function initPropsPanel({ list, count, addBtn, input, urlForm, urlInput, 
     );
   }
 
-  /** Hue / saturation / lightness: recolours the image or every part of the 3D model. */
+  /** Recolour, replace, effects, hiding and painting are the texture panel's: props are listed there as textures. */
   function hslBlock(p) {
-    const set = (key, v, commit) => manager.update(p.id, { hsl: { ...p.hsl, [key]: v } }, commit);
-    const dirty = p.hsl.h !== 0 || p.hsl.s !== 1 || p.hsl.l !== 0;
-    const row = (label, key, min, max, scale, unit) =>
-      sliderRow(label, {
-        min, max, step: 1, value: Math.round(p.hsl[key] * scale), unit, aria: `${p.name} ${label}`,
-        onInput: (v) => set(key, v / scale, false),
-        onCommit: (v) => set(key, v / scale, true),
-      });
-    return h(
-      'div',
-      { class: 'pr-hsl' },
-      h('div', { class: 'pr-sub' }, 'Colour', h('button', { type: 'button', class: 'pr-reset', disabled: !dirty, onclick: () => manager.update(p.id, { hsl: { h: 0, s: 1, l: 0 } }) }, 'Reset')),
-      row('Hue', 'h', -180, 180, 1, '°'),
-      row('Saturation', 's', 0, 200, 100, '%'),
-      row('Lightness', 'l', -100, 100, 100, '%')
-    );
+    return h('p', { class: 'pr-hint' }, `Recolour, replace, effects, hide and paint for this prop are in the Textures panel (listed as “Prop · ${p.name}”).`);
   }
 
   function card(p) {

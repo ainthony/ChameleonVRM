@@ -29,7 +29,7 @@ export function initExportPanel({ list, propsList, texCount, propCount, sizeSele
     if (e.colorize) out.push({ label: 'Colorize', get: () => k.colorize, set: (v) => (k.colorize = v) });
     if (e.opacity) out.push({ label: 'Transparency', get: () => k.opacity, set: (v) => (k.opacity = v) });
     if (e.hidden) out.push({ label: 'Hidden', note: 'part is removed', get: () => k.hidden, set: (v) => (k.hidden = v) });
-    if (e.paint) out.push({ label: 'Vector / brush painting', note: 'flattened into the texture', get: () => k.paint, set: (v) => (k.paint = v) });
+    if (e.paint) out.push({ label: 'Texture painting', note: 'flattened into the texture', get: () => k.paint, set: (v) => (k.paint = v) });
     for (const l of g.layers.filter((x) => x.on && x.layer)) {
       const n = g.layers.indexOf(l) + 1;
       const uv = l.mode === 'uv';
@@ -45,9 +45,9 @@ export function initExportPanel({ list, propsList, texCount, propCount, sizeSele
   }
 
   function render() {
-    const edited = textures.groups.filter(isEdited);
+    const edited = textures.groups.filter((g) => !g.prop && isEdited(g));
     list.replaceChildren();
-    if (!edited.length) list.append(h('p', { class: 'tx-empty' }, 'No textures have been edited yet. Replace, recolour, paint, hide or add effect layers in the Textures panel and they will show up here.'));
+    if (!edited.length) list.append(h('p', { class: 'tx-empty' }, 'No textures have been edited yet. Replace, recolour, hide or add effect layers in the Textures panel and they will show up here.'));
     for (const g of edited) {
       const rs = rows(g);
       const master = h('input', { type: 'checkbox', 'aria-label': `Keep every edit of ${g.label}` });
@@ -103,7 +103,7 @@ export function initExportPanel({ list, propsList, texCount, propCount, sizeSele
   }
 
   function setAll(v) {
-    for (const g of textures.groups.filter(isEdited)) {
+    for (const g of textures.groups.filter((g) => !g.prop && isEdited(g))) {
       const k = keepOf(g);
       Object.assign(k, { replace: v, recolour: v, colorize: v, opacity: v, hidden: v, paint: v });
       k.off = v ? new Set() : new Set(g.layers.map((l) => l.id));
@@ -117,7 +117,7 @@ export function initExportPanel({ list, propsList, texCount, propCount, sizeSele
     const o = options();
     let flat = 0;
     let other = 0;
-    for (const g of textures.groups.filter(isEdited)) {
+    for (const g of textures.groups.filter((g) => !g.prop && isEdited(g))) {
       const e = editsOf(g);
       const k = o.textures[g.key];
       flat += k.layers.length;
@@ -131,6 +131,7 @@ export function initExportPanel({ list, propsList, texCount, propCount, sizeSele
   function options() {
     const textureOpts = {};
     for (const g of textures.groups) {
+      if (g.prop) continue; // props take every edit they have (see exportVrm)
       if (!isEdited(g)) {
         textureOpts[g.key] = { replace: false, recolour: false, colorize: false, opacity: false, hidden: false, paint: false, layers: [] }; // untouched textures have nothing to bake
         continue;

@@ -123,39 +123,32 @@ export function bakeLayered({ base, hsl, tint = null, layers = [], paint = null,
   const L = layers.map((l) => ({ ...l, pix: read(l.image).data, maskPix: l.mask ? read(l.mask).data : null }));
   const paintPix = paint ? read(paint).data : null;
   for (let i = 0; i < px.length; i += 4) {
-    const baseAlpha = px[i + 3] / 255;
     const paintAlpha = paintPix ? paintPix[i + 3] / 255 : 0;
-    if (baseAlpha <= 0 && paintAlpha <= 0) continue;
-    let r = baseAlpha > 0 ? toLinear[px[i]] : 0;
-    let g = baseAlpha > 0 ? toLinear[px[i + 1]] : 0;
-    let b = baseAlpha > 0 ? toLinear[px[i + 2]] : 0;
-    if (baseAlpha > 0 && fn) [r, g, b] = fn(r, g, b);
-    if (baseAlpha > 0 && cz) [r, g, b] = cz(r, g, b);
+    if (px[i + 3] === 0 && paintAlpha <= 0) continue;
+    let r = toLinear[px[i]];
+    let g = toLinear[px[i + 1]];
+    let b = toLinear[px[i + 2]];
+    if (fn) [r, g, b] = fn(r, g, b);
+    if (cz) [r, g, b] = cz(r, g, b);
     for (const l of L) {
-      if (baseAlpha <= 0) continue;
       const a = (l.pix[i + 3] / 255) * l.opacity;
       if (a <= 0) continue;
       let m = 1;
-      if (l.maskPix) {
-        m = Math.min(1, Math.max(0, (LUMA[0] * toLinear[l.maskPix[i]] + LUMA[1] * toLinear[l.maskPix[i + 1]] + LUMA[2] * toLinear[l.maskPix[i + 2]]) * (l.maskPix[i + 3] / 255)));
-        if (l.invertMask) m = 1 - m;
-      }
+      if (l.maskPix) m = Math.min(1, Math.max(0, LUMA[0] * toLinear[l.maskPix[i]] + LUMA[1] * toLinear[l.maskPix[i + 1]] + LUMA[2] * toLinear[l.maskPix[i + 2]]));
       const t = m * a;
       r += (toLinear[l.pix[i]] - r) * t;
       g += (toLinear[l.pix[i + 1]] - g) * t;
       b += (toLinear[l.pix[i + 2]] - b) * t;
     }
     if (paintAlpha > 0) {
-      const pa = paintAlpha;
-      const pr = toLinear[paintPix[i]], pg = toLinear[paintPix[i + 1]], pb = toLinear[paintPix[i + 2]];
-      r = pr * pa + r * (1 - pa);
-      g = pg * pa + g * (1 - pa);
-      b = pb * pa + b * (1 - pa);
+      r = toLinear[paintPix[i]] * paintAlpha + r * (1 - paintAlpha);
+      g = toLinear[paintPix[i + 1]] * paintAlpha + g * (1 - paintAlpha);
+      b = toLinear[paintPix[i + 2]] * paintAlpha + b * (1 - paintAlpha);
+      px[i + 3] = Math.round((paintAlpha + (px[i + 3] / 255) * (1 - paintAlpha)) * 255);
     }
     px[i] = toSrgb8(r);
     px[i + 1] = toSrgb8(g);
     px[i + 2] = toSrgb8(b);
-    px[i + 3] = Math.round((paintAlpha + baseAlpha * (1 - paintAlpha)) * 255);
   }
   out.x.putImageData(new ImageData(px, w, h), 0, 0);
   return out.c;

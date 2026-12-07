@@ -3,10 +3,6 @@ import { icon } from './icons.js';
 import { MAX_LAYERS } from './flatMaterial.js';
 import { wrapSlider } from './sliderNumber.js';
 import { exportTexturePng, exportUvPng } from './paintKit.js';
-import { openVectorEditor } from './vectorEditor.js';
-import { hasPaint } from './vectorPaint.js';
-
-const hasGroupPaint = (g) => hasPaint(g.paintData) || hasPaint(g.basePaintData) || hasPaint(g.replacePaintData);
 
 /** Tiny DOM helper: h('div', {class:'x', onclick}, child, child...) */
 function h(tag, props = {}, ...kids) {
@@ -25,55 +21,18 @@ function h(tag, props = {}, ...kids) {
  * The left-hand texture panel: one row per texture on the model, each with
  * Hide, Replace and Effect (spray / follow-UV layer + mask) controls.
  */
-export function initTexturePanel({ list, filter, count, showAllBtn, manager, toast, previewCanvas = null, resizePreview = () => {}, getBase = () => 'avatar', texturesPanel = document.querySelector('#panel-textures'), getCameraState = () => false, onToggleCamera = async () => {}, onResetPosition = () => {}, onTPose = () => {}, getAnimationsPaused = () => false, onToggleAnimations = () => {}, onSurfacePaintModeChange = () => {}, surfaceRaycast = null }) {
-  let activeVectorEditor = null;
-  let vectorEditorSession = false;
-  let restoreTexturePanelHidden = true;
-  let swappingVectorEditor = false;
+/** Has this texture been changed, painted or hidden? */
+const edited = (g) =>
+  g.hidden || g.opacity < 1 || !!g.replace || !!g.paintCanvas || g.hsl.h !== 0 || g.hsl.s !== 1 || g.hsl.l !== 0 || (!!g.tint?.on && g.tint.amount > 0) || g.layers.some((l) => l.on && l.layer);
 
-  function launchVectorEditor(g, options = {}) {
-    if (!vectorEditorSession) {
-      restoreTexturePanelHidden = texturesPanel?.hidden ?? true;
-      vectorEditorSession = true;
-    }
-    if (activeVectorEditor) {
-      swappingVectorEditor = true;
-      activeVectorEditor.close({ keepTexturesPanel: true });
-      swappingVectorEditor = false;
-    }
-    const editor = openVectorEditor({
-      group: g, manager, toast, previewCanvas, resizePreview, texturesPanel,
-      getCameraState, onToggleCamera, onResetPosition, onTPose,
-      getAnimationsPaused, onToggleAnimations, onSurfacePaintModeChange, surfaceRaycast,
-      startInMaskMode: !!options.startInMaskMode,
-      maskTargetLayer: options.maskTargetLayer ?? null,
-      onSwitchTexture: (nextGroup, nextOptions) => launchVectorEditor(nextGroup, nextOptions),
-      onClose: ({ keepTexturesPanel = false } = {}) => {
-        if (activeVectorEditor === editor) activeVectorEditor = null;
-        if (!keepTexturesPanel && !swappingVectorEditor) {
-          vectorEditorSession = false;
-          if (texturesPanel) {
-            texturesPanel.classList.remove('ve-textures-popout');
-            texturesPanel.hidden = restoreTexturePanelHidden;
-            document.querySelector('#btn-textures')?.setAttribute('aria-pressed', String(!restoreTexturePanelHidden));
-          }
-        }
-      },
-    });
-    activeVectorEditor = editor;
-    return editor;
-  }
-
+export function initTexturePanel({ list, filter, count, showAllBtn, manager, toast, getBase = () => 'avatar', openPaint = null }) {
   const empty = h('p', { class: 'tx-empty' }, 'Load a model to see its textures.');
-
-  function maskHasEditableChanges(layer) { return !!layer && (hasPaint(layer.maskPaintData) || !!layer.maskBase?.file || !!layer.maskPaintTexture); }
 
   function pick(g, slot, layer) {
     const input = h('input', { type: 'file', accept: MEDIA_ACCEPT });
     input.addEventListener('change', async () => {
       const file = input.files?.[0];
       if (!file) return;
-      if (slot === 'mask' && maskHasEditableChanges(layer) && !window.confirm('Replace this mask source? Its editable mask artwork and saved starting frame will be discarded. The current source mask is kept unchanged unless you confirm. Continue?')) return;
       toast(`Loading ${file.name}…`, 0);
       try {
         const media = await manager.setFile(g, slot, file, layer);
@@ -95,10 +54,7 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
       media
         ? [
             h('span', { class: 'fn', title: media.name }, media.animated ? icon('film') : null, media.name),
-            h('button', { type: 'button', class: 'x', title: 'Remove', 'aria-label': `Remove ${label}`, onclick: () => {
-              if (slot === 'mask' && maskHasEditableChanges(layer) && !window.confirm('Remove this mask source and all editable mask artwork for this effect layer? This cannot be undone.')) return;
-              manager.clearFile(g, slot, layer);
-            } }, icon('x')),
+            h('button', { type: 'button', class: 'x', title: 'Remove', 'aria-label': `Remove ${label}`, onclick: () => manager.clearFile(g, slot, layer) }, icon('x')),
           ]
         : null
     );
@@ -204,13 +160,13 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
       opacityRow(g, 'effect', !l.layer, l),
       speedRow(g, 'layer', l.layer, l),
       fileRow(g, 'Mask', l.mask, 'mask', l),
-      h('label', { class: 'sw mask-invert-toggle', title: 'Reverse the mask: black reveals the effect and white hides it.' },
-        h('input', { type: 'checkbox', checked: !!l.maskInverted, disabled: !l.mask && !l.maskPaintTexture && !l.maskBase && !hasPaint(l.maskPaintData), onchange: (ev) => manager.setMaskInverted(g, ev.target.checked, l) }),
-        'Invert mask'),
-      h('button', { type: 'button', class: 'draw-mask-btn', disabled: !l.layer, title: l.layer ? `Paint an editable UV mask for Follow UV layer ${i + 1}` : 'Add an effect texture before drawing its mask', onclick: () => {
-        if (l.mask?.animated && !l.maskPaintTexture && !window.confirm('This mask is animated. Entering Draw Mask captures its current frame for editable painting, so the painted result will be static. The original animated source is preserved and can be restored with Clear mask artwork. Continue?')) return;
-        launchVectorEditor(g, { startInMaskMode: true, maskTargetLayer: l });
-      } }, 'Draw Mask'),
+      openPaint
+        ? h('button', { type: 'button', class: 'paint-cta small', disabled: !l.layer, title: l.layer ? 'Paint where this effect shows (black hides, white shows)' : 'Add a texture to this layer first',
+            onclick: async () => {
+              if (!manager.paintUi?.active) await openPaint(g);
+              manager.paintUi?.editMask(g, l);
+            } }, '✏️ Draw mask on the model')
+        : null,
       h(
         'label',
         { class: 'sw' },
@@ -225,14 +181,23 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
     return h(
       'div',
       { class: 'tx-body' },
+      openPaint
+        ? h(
+            'div',
+            { class: 'grp' },
+            h('h4', {}, 'Texture paint'),
+            h('div', { class: 'paint-row' },
+              manager.paintUi?.active
+                ? h('button', { type: 'button', class: 'paint-cta now', onclick: () => manager.paintUi.select(g) }, '🖌 Painting this texture')
+                : h('button', { type: 'button', class: 'paint-cta', onclick: () => openPaint(g) }, g.paintCanvas ? '🎨 Edit painting' : '🎨 Paint on model'),
+              g.paintCanvas
+                ? h('label', { class: 'sw' }, h('input', { type: 'checkbox', checked: g.paintVisible !== false, onchange: (ev) => manager.setPaintVisible(g, ev.target.checked) }), 'Show painting')
+                : null)
+          )
+        : null,
       h('div', { class: 'grp' }, h('h4', {}, 'Whole texture transparency'), opacityRow(g)),
       hslGroup(g),
       tintGroup(g),
-      h('div', { class: 'grp tx-paint-group' }, h('h4', {}, 'Texture paint'),
-        h('p', { class: 'tx-empty' }, 'Draw editable vector paths, images, and brush strokes directly on this UV texture.'),
-        h('button', { type: 'button', class: 'add-layer', onclick: () => launchVectorEditor(g) }, 'Open Texture Paint'),
-        h('button', { type: 'button', class: 'tx-paint-visibility', disabled: !hasGroupPaint(g), title: hasGroupPaint(g) ? 'Hide or show Texture Paint for this texture only' : 'Paint something first to enable visibility', 'aria-pressed': String(g.paintVisible !== false), onclick: () => manager.setPaintVisible(g, g.paintVisible === false) },
-          icon(g.paintVisible === false ? 'eyeOff' : 'eye'), g.paintVisible === false ? ' Show paint on this texture' : ' Hide paint on this texture')),
       h('div', { class: 'grp' }, h('h4', {}, 'Replace texture'), fileRow(g, 'Image / animation', g.replace, 'replace'), opacityRow(g, 'replace', !g.replace), speedRow(g, 'replace', g.replace)),
       h(
         'div',
@@ -256,7 +221,7 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
   }
 
   function row(g) {
-    const tags = [hasGroupPaint(g) && 'painted', g.hidden && 'hidden', g.opacity < 1 && `${Math.round(g.opacity * 100)}% opaque`, g.replace && 'replaced', (g.hsl.h !== 0 || g.hsl.s !== 1 || g.hsl.l !== 0) && 'recoloured', ...g.layers.filter((l) => l.on && l.layer).map((l, i, all) => (all.length > 1 ? `layer ${g.layers.indexOf(l) + 1}: ` : '') + (l.mode === 'uv' ? 'UV effect' : 'spray'))].filter(Boolean);
+    const tags = [g.hidden && 'hidden', g.opacity < 1 && `${Math.round(g.opacity * 100)}% opaque`, g.replace && 'replaced', g.paintCanvas && 'painted', (g.hsl.h !== 0 || g.hsl.s !== 1 || g.hsl.l !== 0) && 'recoloured', ...g.layers.filter((l) => l.on && l.layer).map((l, i, all) => (all.length > 1 ? `layer ${g.layers.indexOf(l) + 1}: ` : '') + (l.mode === 'uv' ? 'UV effect' : 'spray'))].filter(Boolean);
     const sub = `${g.matNames.join(', ') || 'no material name'} · ${g.meshes.length} mesh${g.meshes.length === 1 ? '' : 'es'}`;
     return h(
       'div',
@@ -272,6 +237,7 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
             'aria-expanded': String(!!g.open),
             onclick: () => {
               g.open = !g.open;
+              if (g.open) manager.paintUi?.select(g); // while painting, opening a texture makes it the one being painted
               render();
             },
           },
@@ -296,13 +262,32 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
     );
   }
 
+  // Categories: All, Edited (anything changed, painted or hidden), Hidden, Props.
+  const CATS = [
+    ['all', 'All', () => true],
+    ['edited', 'Edited', (g) => edited(g)],
+    ['hidden', 'Hidden', (g) => g.hidden],
+    ['props', 'Props', (g) => !!g.prop],
+  ];
+  let cat = 'all';
+  const cats = h('div', { class: 'tx-cats', role: 'tablist', 'aria-label': 'Texture categories' });
+  filter.closest('.tx-tools')?.after(cats);
+
   function render() {
     const keep = list.scrollTop;
     const q = filter.value.trim().toLowerCase();
-    const shown = manager.groups.filter((g) => !q || g.label.toLowerCase().includes(q) || g.matNames.some((n) => n.toLowerCase().includes(q)));
+    const inCat = CATS.find((c) => c[0] === cat)[2];
+    const shown = manager.groups.filter((g) => inCat(g) && (!q || g.label.toLowerCase().includes(q) || g.matNames.some((n) => n.toLowerCase().includes(q))));
     count.textContent = manager.groups.length ? `${manager.groups.length} texture${manager.groups.length === 1 ? '' : 's'}` : '';
     showAllBtn.hidden = !manager.groups.some((g) => g.hidden);
-    list.replaceChildren(...(manager.groups.length ? shown.map(row) : [empty]));
+    cats.replaceChildren(
+      ...CATS.map(([id, label, test]) => {
+        const n = manager.groups.filter(test).length;
+        return h('button', { type: 'button', role: 'tab', class: `tx-cat${id === cat ? ' on' : ''}`, 'aria-selected': String(id === cat), onclick: () => { cat = id; render(); } }, label, h('small', {}, String(n)));
+      })
+    );
+    const none = h('p', { class: 'tx-empty' }, manager.groups.length ? `No ${cat === 'all' ? '' : CATS.find((c) => c[0] === cat)[1].toLowerCase() + ' '}textures${q ? ' match that search' : ' here'}.` : empty.textContent);
+    list.replaceChildren(...(shown.length ? shown.map(row) : [manager.groups.length ? none : empty]));
     list.scrollTop = keep;
   }
 

@@ -14,7 +14,7 @@ async function isModel(file) {
 }
 
 /** Load a 3D model as a prop: centred, scaled so its longest side is 1, and drawn unlit like the avatar. */
-async function loadModel(file, hsl) {
+async function loadModel(file) {
   const buf = await file.arrayBuffer();
   const gltf = await new GLTFLoader().parseAsync(/\.gltf$/i.test(file.name) ? new TextDecoder().decode(buf) : buf, '');
   const root = gltf.scene;
@@ -30,7 +30,6 @@ async function loadModel(file, hsl) {
     const out = list.map((src) => {
       if (!swapped.has(src)) {
         const m = makePropMaterial(src.map ?? null, {
-          hsl,
           color: src.map ? 0xffffff : (src.color ?? 0xffffff),
           side: src.side,
           transparent: !!src.transparent,
@@ -237,10 +236,7 @@ export class PropManager {
 
   /** Read a file as an image / animation / video, or as a 3D model. Carries the prop's recolour uniform. */
   async load(file, settings = {}) {
-    const c = cleanHsl(settings.hsl);
-    const hsl = { value: new THREE.Vector3((c.h * Math.PI) / 180, c.s, c.l) };
-    const media = (await isModel(file)) ? await loadModel(file, hsl) : await loadMedia(file);
-    media.hsl = hsl;
+    const media = (await isModel(file)) ? await loadModel(file) : await loadMedia(file);
     media.file = file; // remembered so undo can bring a deleted prop back
     return media;
   }
@@ -285,7 +281,7 @@ export class PropManager {
       const w = im?.videoWidth || im?.naturalWidth || im?.width || 1;
       const hgt = im?.videoHeight || im?.naturalHeight || im?.height || 1;
       p.aspect = hgt / w;
-      p.mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), makePropMaterial(media.texture, { hsl: media.hsl }));
+      p.mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), makePropMaterial(media.texture));
       p.mesh.frustumCulled = false;
       p.materials = [p.mesh.material];
     }
@@ -333,8 +329,8 @@ export class PropManager {
       m.transparent = transparent;
       m.side = side;
     }
-    p.media.hsl.value.set((p.hsl.h * Math.PI) / 180, p.hsl.s, p.hsl.l);
     p.mesh.visible = p.visible && p.opacity > 0;
+    this.afterPose?.(p); // the texture manager re-derives its edits from the prop's own opacity and sides
   }
 
   // ------------------------------------------------------------------ undo ----

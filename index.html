@@ -31,6 +31,7 @@
   </head>
   <body>
     <canvas id="stage"></canvas>
+    <canvas id="track-view" hidden aria-label="Tracking view (landmarks only)"></canvas>
     <!-- Tracking source only: never displayed (no preview, by design). -->
     <video id="cam" playsinline muted aria-hidden="true" tabindex="-1"></video>
 
@@ -44,6 +45,7 @@
       <button type="button" id="btn-settings" data-panel="settings" data-icon="gear" title="Settings" aria-label="Settings" aria-pressed="false"></button>
       <button type="button" id="btn-export" data-panel="export" data-icon="download" title="Export" aria-label="Export" aria-pressed="false"></button>
       <button type="button" id="btn-freeze" data-icon="pause" title="Stop all moving textures and props (use it if the model slows down)" aria-label="Stop animations" aria-pressed="false"></button>
+      <button type="button" id="btn-track" data-icon="track" title="Show what is being tracked (landmarks only, no camera picture; not shown in picture-in-picture)" aria-label="Show tracking" aria-pressed="false"></button>
       <button type="button" id="btn-pip" data-icon="pip" title="Pop out avatar only (picture-in-picture)" aria-label="Pop out avatar only" aria-pressed="false" hidden></button>
       <button type="button" id="btn-hideui" data-icon="eye" title="Hide interface (move to the right edge or bottom-right to bring it back)" aria-label="Hide interface" aria-pressed="false"></button>
     </nav>

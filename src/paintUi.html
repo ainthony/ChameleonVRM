@@ -1,0 +1,123 @@
+<div id="paintui" hidden>
+<header>
+    <h1>Texture Paint</h1>
+    <span class="file" id="modelName"></span>
+    <span class="spacer"></span>
+    <button id="demo" hidden></button>
+    <label hidden><input id="glb" type="file" /></label>
+    <label class="hint" style="display:flex;align-items:center;gap:6px"><span>New layer size</span>
+      <select id="res"><option value="1024">1024</option><option value="2048" selected>2048</option><option value="4096">4096</option></select>
+    </label>
+    <button id="pbPause" class="hdr-btn" type="button">Pause Animations</button>
+    <button id="pbCam" class="hdr-btn" type="button">Camera: Off</button>
+    <button id="pbTpose" class="hdr-btn" type="button" title="Stop tracking and pose the avatar in a T-pose">T-Pose</button>
+    <button id="pbReset" class="hdr-btn" type="button" title="Stop tracking and restore the avatar to its resting pose and view">Reset Position</button>
+    <button id="resetCam" hidden></button>
+    <button id="done" type="button" title="Close the painter (your painting stays on the model)" aria-label="Close">&#x2715;</button>
+  </header>
+
+  <div class="toolbar">
+    <button id="t-select" class="icon" title="Select (V)">Select</button>
+    <button id="t-direct" class="icon" title="Direct select (A)">Direct</button>
+    <button id="t-pen" class="icon" title="Pen (P)">Pen</button>
+    <button id="t-rect" class="icon" title="Rectangle (M)">Rect</button>
+    <button id="t-ellipse" class="icon" title="Ellipse (L)">Ellipse</button>
+    <span class="sep"></span>
+    <button id="t-brush" class="icon" title="Brush (B)">Brush</button>
+    <button id="t-erase" class="icon" title="Erase (E)">Erase</button>
+    <button id="t-move" class="icon" title="Move image (M)">Move image</button>
+    <span class="sep"></span>
+    <button id="undo" title="Undo (Ctrl+Z)">Undo</button>
+    <button id="redo" title="Redo (Ctrl+Shift+Z)">Redo</button>
+    <span class="sep"></span>
+    <button id="guide" title="Show the UV wireframe and seams">UV Guide</button>
+    <span class="sep"></span>
+    <button id="symBarX" class="symbtn" type="button" title="Mirror strokes left-right across the X axis (cyan line on the UV panel; drag it to move it)">Mirror X</button>
+    <button id="symBarY" class="symbtn" type="button" title="Mirror strokes up-down across the Y axis (amber line on the UV panel; drag it to move it)">Mirror Y</button>
+    <span class="sep"></span>
+    <button id="maskBtn" type="button" title="Paint a grayscale mask for a texture-effect layer (white shows the effect, black hides it)">Draw Mask</button>
+    <span class="sep"></span>
+    <button id="togLeft" class="on" title="Show or hide the textures panel">Textures</button>
+    <button id="togUv" class="on" title="Show or hide the UV texture panel">UV panel</button>
+    <span class="hint" id="toolHint"></span>
+  </div>
+
+  <div class="mask-bar" id="maskBar"><strong>Drawing a mask</strong><span id="maskInfo"></span><span style="flex:1"></span><span><button id="maskHide" type="button">Paint black (hide)</button> <button id="maskShow" type="button">Paint white (show)</button></span><button id="maskFill" type="button">Fill white</button><button id="maskClear" type="button">Fill black</button><button id="maskCancel" type="button">Cancel</button><button id="maskDone" type="button">Done</button></div>
+  <aside class="left" id="leftAside">
+    <div id="texDock"></div>
+    <div hidden><input id="texFilter" /><button id="showAll"></button><button id="hideAll"></button><span id="texCount"></span><div id="texList"></div></div>
+  </aside>
+
+  <main class="centre">
+    <section class="pane">
+      <div class="panel-head">Live 3D model<span class="spacer"></span><span class="hint" style="text-transform:none">Brush paints on the surface. Vector tools edit the same UVs.</span></div>
+      <div class="canvas-wrap">
+        <div id="viewSlot"></div>
+        <div id="hud"></div>
+      </div>
+    </section>
+  </main>
+
+  <div id="splitter" role="separator" aria-orientation="vertical" tabindex="0" title="Drag to resize the 3D view and the UV panel. Double-click to reset."></div>
+
+  <section class="pane uvpanel" id="uvPanel">
+    <div class="panel-head">UV texture<span class="spacer"></span><span id="matName" class="hint" style="text-transform:none"></span></div>
+    <div class="canvas-wrap">
+      <canvas id="board"></canvas>
+    </div>
+  </section>
+
+  <aside class="right">
+    <h2>Layers</h2>
+    <div class="row" style="margin-top:0">
+      <button id="addPaint">+ Paint Layer</button>
+      <button id="addVector">+ Vector Layer</button>
+    </div>
+    <div id="layers"></div>
+    <div id="moveRow" class="hint" style="display:none">
+      Move the selected paint layer: X <input id="moveX" type="range" min="-100" max="100" value="0" />
+      Y <input id="moveY" type="range" min="-100" max="100" value="0" />
+      <span class="hint">(a move keeps the layer's pixels; painting on it resets the move)</span>
+    </div>
+
+    <h2>Vector style</h2>
+    <p class="hint">Applies to the selection, or to new shapes when nothing is selected.</p>
+    <div class="style-box">
+      <div class="row" style="margin-top:0"><label style="min-width:0"><input id="fillOn" type="checkbox" checked /> Fill</label><input id="fillColor" type="color" value="#e9c46a" /><input id="fillOp" type="range" min="0" max="100" value="100" /></div>
+      <div class="row"><label style="min-width:0"><input id="strokeOn" type="checkbox" checked /> Stroke</label><input id="strokeColor" type="color" value="#264653" /><input id="strokeOp" type="range" min="0" max="100" value="100" /></div>
+      <div class="row"><label>Width</label><input id="strokeW" type="range" min="1" max="200" value="8" /><output id="strokeWOut">8px</output></div>
+      <div class="row"><label>Brush</label><select id="strokeBrush"><option value="">Round (procedural)</option></select></div>
+    </div>
+
+    <h2>Brush</h2>
+    <div class="brush-big"><img id="brushImg" alt="" hidden /><div><div class="nm" id="brushName">Round (procedural)</div><div class="note" id="presetNote"></div></div></div>
+    <div class="brush-grid" id="brushGrid"></div>
+    <div class="row"><label>Preset</label><select id="preset"><option value="">Round (procedural)</option></select></div>
+    <div class="row"><label>Size</label><input id="size" type="range" min="2" max="300" value="60" /><output id="sizeOut">60</output></div>
+    <div class="row"><label>Flow</label><input id="flow" type="range" min="1" max="100" value="100" /><output id="flowOut">100%</output></div>
+    <div class="row"><label>Opacity</label><input id="opacity" type="range" min="1" max="100" value="100" /><output id="opacityOut">100%</output></div>
+    <div class="row"><label>Stabilizer</label><input id="stab" type="range" min="0" max="95" value="0" /><output id="stabOut">0%</output></div>
+    <div class="row"><label>Colour</label><input id="color" type="color" value="#2b2118" /></div>
+    <div class="row"><label>Krita bundle</label><input id="bundle" type="file" accept=".bundle,.zip,.kpp" /></div>
+
+    <h2>Symmetry axes</h2>
+    <p class="hint">Strokes are mirrored across these lines (they show on the UV panel; drag a line there to move it). Same buttons in the toolbar.</p>
+    <div class="sym-card">
+      <div class="row" style="margin-top:0"><label class="sym-chip x" style="display:flex;gap:6px;align-items:center"><input id="symX" type="checkbox" /> X</label><input id="symXAt" type="range" min="0" max="1" step="0.001" value="0.5" /><input id="symXNum" type="number" min="0" max="1" step="0.001" value="0.5" /></div>
+      <div class="row"><label class="sym-chip y" style="display:flex;gap:6px;align-items:center"><input id="symY" type="checkbox" /> Y</label><input id="symYAt" type="range" min="0" max="1" step="0.001" value="0.5" /><input id="symYNum" type="number" min="0" max="1" step="0.001" value="0.5" /></div>
+      <div class="row"><button id="symCenter" type="button">Centre both</button></div>
+    </div>
+
+    <h2>Import / export</h2>
+    <div class="row" style="margin-top:0"><button id="export">Save texture PNG</button></div>
+    <div class="row"><button id="exportSvg">Export UV SVG</button></div>
+    <div class="row"><label>Import SVG</label><input id="importSvg" type="file" accept=".svg,image/svg+xml" /></div>
+    <div class="row"><label>Import image</label><input id="importImage" type="file" accept="image/png,image/jpeg,image/webp,image/gif" /></div>
+    <p class="hint">Import replaces the selected texture's vector layers (undoable).</p>
+  </aside>
+
+  <footer>
+    <span id="status">Ready.</span>
+    <span class="spacer"></span>
+  </footer>
+</div>

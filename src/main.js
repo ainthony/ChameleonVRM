@@ -4,6 +4,7 @@ import { loadVRM, disposeVRM } from './avatar.js';
 import { applyFlatShading, screenSize, setLighting } from './flatMaterial.js';
 import { TextureManager } from './textures.js';
 import { initTexturePanel } from './texturePanel.js';
+import { initPaintStudio } from './paintStudio.js';
 import { fetchRemote } from './remote.js';
 import { exportVrm } from './exportVrm.js';
 import { initExportPanel } from './exportPanel.js';
@@ -26,8 +27,6 @@ import {
   relaxFace,
   restBody,
   relaxHands,
-  resetTrackedPose,
-  setTrackedTPose,
   settings,
 } from './tracking.js';
 import { loadPrefs, savePrefs, saveFile, loadFile, removeFile } from './storage.js';
@@ -39,6 +38,7 @@ import {
 import { initAvatarPanel } from './avatarPanel.js';
 import { enhanceSliders } from './sliderNumber.js';
 import { enhanceDuals } from './rangeDual.js';
+import { createTrackView } from './trackView.js';
 import { History } from './history.js';
 import { confirmDialog } from './dialog.js';
 
@@ -96,58 +96,11 @@ camera.position.set(0, 1.35, 1.0);
 let camDist = 1.0;
 let vrm = null;
 let pivotY = 1.3; // the avatar turns and tilts around its head height, not its feet
+
+// The avatar lives in a root group so user rotation/position never fights the
+// rotation three-vrm applies to the VRM scene itself.
 const avatarRoot = new THREE.Group();
 scene.add(avatarRoot);
-
-// Shared raycasting entry point for Texture Paint's direct 3D surface mode.
-// UV coordinates are returned in the same top-left pixel space as the UV guide.
-const surfaceRaycaster = new THREE.Raycaster();
-const surfacePointer = new THREE.Vector2();
-let surfacePaintModeActive = false;
-let visibleSurfaceMeshes = [];
-let surfaceMeshCacheDirty = true;
-function rebuildSurfaceMeshCache() {
-  visibleSurfaceMeshes = [];
-  if (avatarRoot) avatarRoot.traverse((object) => {
-    if (!object.isMesh || !object.geometry?.attributes?.uv) return;
-    for (let parent = object; parent; parent = parent.parent) if (parent.visible === false) return;
-    visibleSurfaceMeshes.push(object);
-  });
-  surfaceMeshCacheDirty = false;
-}
-function raycastSurfaceUv(clientX, clientY, group, textureWidth, textureHeight) {
-  const materialSet = group?.materials instanceof Set ? group.materials : new Set(group?.materials ?? []);
-  if (!vrm || !materialSet.size || !avatarRoot) return null;
-  const rect = canvas.getBoundingClientRect();
-  if (!rect.width || !rect.height || clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
-  surfacePointer.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
-  surfaceRaycaster.setFromCamera(surfacePointer, camera);
-
-  // Cache the whole visible avatar mesh list. Traversing the complete VRM tree
-  // on every pointer sample was a major source of drawing latency. Refresh the
-  // cache when surface mode starts or the avatar is replaced.
-  if (surfaceMeshCacheDirty) rebuildSurfaceMeshCache();
-  const hits = surfaceRaycaster.intersectObjects(visibleSurfaceMeshes, false);
-  for (const hit of hits) {
-    const materialList = Array.isArray(hit.object.material) ? hit.object.material : [hit.object.material];
-    const materialIndex = Number(hit.face?.materialIndex ?? 0);
-    const material = materialList[materialIndex] ?? materialList[0];
-    // The first visible surface is authoritative. If it belongs to another
-    // texture group, do not skip it and accidentally paint through the model.
-    if (!materialSet.has(material) || !hit.uv) return null;
-    return {
-      x: Math.max(0, Math.min(textureWidth - 1, hit.uv.x * textureWidth)),
-      y: Math.max(0, Math.min(textureHeight - 1, hit.uv.y * textureHeight)),
-      uv: { x: hit.uv.x, y: hit.uv.y },
-      meshUuid: hit.object.uuid,
-      faceIndex: hit.faceIndex,
-    };
-  }
-  return null;
-}
-
-// The avatar lives in avatarRoot so user rotation/position never fights the
-// rotation three-vrm applies to the VRM scene itself.
 
 const setBackground = (hex, clear = false) => {
   scene.background = clear ? null : new THREE.Color(hex);
@@ -159,11 +112,17 @@ setBackground(prefs.bg, prefs.bgClear);
 
 // Custom background picture, scaled to cover the window like CSS background-size: cover.
 let bgTex = null;
+// The avatar normally fills the window; while painting it fills the painter's 3D box instead.
+let viewHost = null;
+const viewSize = () => {
+  const r = viewHost?.getBoundingClientRect();
+  return r && r.width > 8 && r.height > 8 ? { w: Math.round(r.width), h: Math.round(r.height) } : { w: window.innerWidth, h: window.innerHeight };
+};
 function fitBgImage() {
   if (!bgTex) return;
   const img = bgTex.image;
   const ia = (img.naturalWidth || img.width) / (img.naturalHeight || img.height);
-  const va = window.innerWidth / window.innerHeight;
+  const va = viewSize().w / viewSize().h;
   const rx = va > ia ? 1 : va / ia;
   const ry = va > ia ? ia / va : 1;
   bgTex.repeat.set(rx, ry);
@@ -204,12 +163,7 @@ if (prefs.bgImage) {
 }
 
 function resize() {
-  // The editor temporarily reparents the existing WebGL canvas into its live-model pane.
-  // Size the same renderer to that pane so the preview remains interactive and correctly proportioned.
-  const previewParent = canvas.parentElement?.classList.contains('ve-model-canvas-wrap') ? canvas.parentElement : null;
-  const rect = previewParent?.getBoundingClientRect();
-  const w = Math.max(1, Math.round(rect?.width || window.innerWidth));
-  const h = Math.max(1, Math.round(rect?.height || window.innerHeight));
+  const { w, h } = viewSize();
   renderer.setSize(w, h, false);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
@@ -264,12 +218,13 @@ function resetView() {
   persist();
 }
 $('reset-view').addEventListener('click', resetView);
-canvas.addEventListener('dblclick', (event) => { if (!surfacePaintModeActive) resetView(event); });
+// (no double-click reset while painting: a double click there adds a path point)
+canvas.addEventListener('dblclick', () => { if (!document.body.classList.contains('painting')) resetView(); });
 
 // World units per screen pixel at the avatar's distance.
 function worldPerPixel() {
   const h = 2 * camDist * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / camera.zoom;
-  return h / window.innerHeight;
+  return h / viewSize().h;
 }
 function pan(dx, dy) {
   const k = worldPerPixel();
@@ -281,24 +236,13 @@ function pan(dx, dy) {
 // Mouse: right-drag or Shift-drag moves, wheel zooms.
 const pointers = new Map();
 let pinch = null;
-function setSurfacePaintModeActive(active) {
-  surfacePaintModeActive = !!active;
-  if (surfacePaintModeActive) rebuildSurfaceMeshCache();
-  // Clear any in-progress orbit gesture before handing pointer input to the
-  // Texture Paint editor. All identifiers exist before this callback is used.
-  pointers.clear();
-  pinch = null;
-  canvas.style.cursor = surfacePaintModeActive ? 'none' : '';
-}
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('pointerdown', (e) => {
-  if (surfacePaintModeActive) return;
   canvas.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   pinch = null;
 });
 canvas.addEventListener('pointermove', (e) => {
-  if (surfacePaintModeActive) return;
   const p = pointers.get(e.pointerId);
   if (!p) return;
   const dx = e.clientX - p.x;
@@ -355,6 +299,9 @@ function toast(msg, ms = 4000) {
 // --------------------------------------------------------------- avatar ----
 const textures = new TextureManager();
 const props = new PropManager();
+props.afterPose = (p) => textures.refreshProp(p);
+// props are textures too: the Textures panel lists them and every edit and effect applies to them
+props.onChange(() => textures.syncProps(props));
 const objectUrls = [];
 const urlFor = (file) => {
   const u = URL.createObjectURL(file);
@@ -399,15 +346,15 @@ async function showAvatar(file, item) {
     const next = await loadVRM(urlFor(file));
     if (vrm) {
       avatarRoot.remove(vrm.scene);
-      surfaceMeshCacheDirty = true;
       props.release();
       disposeVRM(vrm);
     }
     vrm = next;
+    poseHold = false;
     applyFlatShading(vrm);
     avatarRoot.add(vrm.scene);
-    surfaceMeshCacheDirty = true;
-    if (surfacePaintModeActive) rebuildSurfaceMeshCache();
+    tposeHold = false;
+    paintStudio.newAvatar();
     $('hint').hidden = true;
     // Re-applies this model's saved choices; an example's preset is applied only the first time it is opened.
     const texturesReady = textures
@@ -588,7 +535,7 @@ $('ex-go').addEventListener('click', async () => {
     const r = await confirmDialog({
       title: 'Before you export',
       body: [
-        'Built into the .vrm: what is ticked in the Export panel - replaced textures, recolours, transparency, hidden parts, UV effect layers (flattened into the texture) and visible props.',
+        'Built into the .vrm: what is ticked in the Export panel - replaced textures, recolours, transparency, hidden parts, texture painting, UV effect layers (flattened into the texture) and visible props.',
         'Never included: screen-space effect layers and the Lighting settings.',
       ],
       okText: 'Export',
@@ -936,7 +883,50 @@ exportPanel = initExportPanel({
   props,
 });
 
+// "Hold T-pose": the avatar's own rest pose (arms out) for painting sleeves and gloves; the face keeps tracking.
+let tposeHold = false;
+// Camera turned off from the painter: the avatar keeps the pose it had instead of relaxing to idle.
+let poseHold = false;
+const paintStudio = initPaintStudio({
+  manager: textures,
+  props,
+  getActive: () => active,
+  toast,
+  scene,
+  renderer,
+  camera,
+  canvas,
+  getRoot: () => avatarRoot,
+  setViewHost: (el) => {
+    viewHost = el;
+    resize();
+    applyView();
+  },
+  controls: {
+    toggleFreeze: () => freezeBtn.click(),
+    isFrozen: () => animsFrozen,
+    toggleCamera: async () => {
+      if (camBusy) return;
+      if (tracking) { stopCamera(); poseHold = true; } else await startCamera();
+    },
+    releasePose: () => { poseHold = false; },
+    isTracking: () => tracking,
+    tpose: () => {
+      tposeHold = !tposeHold;
+      toast(tposeHold ? 'T-pose held. Click again to let the avatar move.' : 'T-pose released.', 2000);
+    },
+    isTposed: () => tposeHold,
+    resetPosition: () => {
+      tposeHold = false;
+      poseHold = false;
+      resetView();
+      toast('View reset.', 1500);
+    },
+  },
+});
+
 initTexturePanel({
+  openPaint: (g) => paintStudio.open(g?.key),
   getBase: () => (active?.file.name ?? 'avatar').replace(/\.[^.]+$/, ''),
   list: $('tx-list'),
   filter: $('tx-filter'),
@@ -944,43 +934,23 @@ initTexturePanel({
   showAllBtn: $('tx-showall'),
   manager: textures,
   toast,
-  previewCanvas: canvas,
-  resizePreview: resize,
-  texturesPanel: $('panel-textures'),
-  getCameraState: () => tracking,
-  onToggleCamera: async (nextOn) => {
-    if (nextOn) {
-      if (!tracking) await startCamera();
-    } else {
-      stopCamera({ preservePose: true });
-    }
-  },
-  onResetPosition: resetVectorPreviewPosition,
-  onTPose: setVectorPreviewTPose,
-  getAnimationsPaused: () => animsFrozen,
-  onToggleAnimations: (paused) => setAnimationsFrozen(paused),
-  onSurfacePaintModeChange: setSurfacePaintModeActive,
-  surfaceRaycast: raycastSurfaceUv,
 });
 
 // --------------------------------------------------------------- camera ----
 const video = $('cam');
 let tracker = null;
 let tracking = false;
-let trackingPoseFrozen = false;
 
 async function syncOptionalTrackers() {
-  if (!tracker) return null;
+  if (!tracker) return;
   try {
     if (settings.body) await tracker.enablePose();
     else tracker.disablePose();
     if (settings.hands) await tracker.enableHands();
     else tracker.disableHands();
-    return null;
   } catch (err) {
-    // Face tracking is independent; an optional pose/hand model must not prevent it.
-    console.error('[tracking] optional body/hand tracker failed:', err);
-    return err;
+    console.error(err);
+    toast(`Couldn't start body/hand tracking: ${err.message}`, 8000);
   }
 }
 
@@ -992,8 +962,8 @@ for (const key of ['body', 'hands']) {
     persist();
     if (tracker) {
       toast(box.checked ? 'Loading tracker…' : 'Tracker off.', box.checked ? 0 : 2000);
-      const err = await syncOptionalTrackers();
-      if (box.checked) toast(err ? `Optional tracking unavailable: ${err.message}` : 'Ready.');
+      await syncOptionalTrackers();
+      if (box.checked) toast('Ready.');
     }
   });
 }
@@ -1004,7 +974,6 @@ function setCamUI(on) {
   camBtn.setAttribute('aria-pressed', String(on));
   camBtn.title = camBtn.ariaLabel = on ? 'Stop camera' : 'Start camera';
   hydrateIcons(camBtn.parentElement);
-  window.dispatchEvent(new CustomEvent('chameleon-camera-state', { detail: { on: !!on, frozen: trackingPoseFrozen } }));
 }
 let camBusy = false;
 
@@ -1024,60 +993,25 @@ async function refreshCameras() {
 navigator.mediaDevices?.addEventListener?.('devicechange', refreshCameras);
 refreshCameras();
 
-async function waitForVideoFrame(el, timeoutMs = 10000) {
-  if (el.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && el.videoWidth > 0) return;
-  await new Promise((resolve, reject) => {
-    let timer;
-    const cleanup = () => {
-      clearTimeout(timer);
-      el.removeEventListener('loadeddata', check);
-      el.removeEventListener('error', fail);
-    };
-    const check = () => {
-      if (el.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && el.videoWidth > 0) {
-        cleanup();
-        resolve();
-      }
-    };
-    const fail = () => {
-      cleanup();
-      reject(new Error('The camera opened but did not provide a video frame. Check that another app is not using it.'));
-    };
-    el.addEventListener('loadeddata', check);
-    el.addEventListener('error', fail, { once: true });
-    timer = setTimeout(() => {
-      cleanup();
-      reject(new Error('Timed out waiting for the camera video. Check camera permission and close other apps using the webcam.'));
-    }, timeoutMs);
-    check();
-  });
-}
-
 /** Open the chosen camera (falls back to the default one if it has gone away). */
 async function openStream() {
-  if (!navigator.mediaDevices?.getUserMedia) {
-    throw new Error('Camera access is unavailable. Open ChameleonVRM on localhost or HTTPS and allow camera permission in your browser.');
-  }
-  const size = { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } };
+  const size = { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 30 } };
   const get = (v) => navigator.mediaDevices.getUserMedia({ video: { ...size, ...v }, audio: false });
   let stream;
   if (settings.cameraId) {
     try {
       stream = await get({ deviceId: { exact: settings.cameraId } });
     } catch (err) {
-      if (!['OverconstrainedError', 'NotFoundError', 'NotReadableError', 'AbortError'].includes(err.name)) throw err;
+      if (!['OverconstrainedError', 'NotFoundError'].includes(err.name)) throw err;
       settings.cameraId = '';
       persist();
-      toast('The selected camera is unavailable; trying the default camera.', 4000);
+      toast('That camera isn\'t available any more; using the default one.', 4000);
     }
   }
   stream ??= await get({ facingMode: 'user' });
   video.srcObject?.getTracks().forEach((t) => t.stop());
   video.srcObject = stream;
-  video.muted = true;
-  video.playsInline = true;
   await video.play();
-  await waitForVideoFrame(video);
   await refreshCameras(); // device names only appear once permission is granted
 }
 
@@ -1108,83 +1042,30 @@ async function startCamera() {
     await openStream();
     tracker ??= await Tracker.create();
     tracker.setLevel(level);
-
-    // Start face tracking immediately. Pose/hand models are optional and can be
-    // much larger or slower to fetch; never let them hold up face tracking startup.
-    trackingPoseFrozen = false;
+    await syncOptionalTrackers();
     tracking = true;
+    poseHold = false;
     setCamUI(true);
-    toast('Face tracking started. Looking for your face…', 5000);
-    syncOptionalTrackers().then((optionalTrackerError) => {
-      if (tracking && optionalTrackerError) {
-        toast(`Face tracking is running, but body/hand tracking is unavailable: ${optionalTrackerError.message}`, 9000);
-      }
-    });
-    // Distinguish a running camera from a model that is not finding a face.
-    const startAt = performance.now();
-    setTimeout(() => {
-      if (!tracking || !tracker || tracker.faceAt >= startAt) return;
-      toast('Camera is running, but no face has been detected yet. Face the camera, improve the lighting, and check the browser console if this continues.', 8000);
-    }, 6000);
+    toast('Tracking started.');
   } catch (err) {
-    console.error('[camera] start failed:', err);
+    console.error(err);
     video.srcObject?.getTracks().forEach((t) => t.stop());
     video.srcObject = null;
-    toast(`Couldn't start camera/tracking: ${err.message}`, 10000);
+    toast(`Couldn't start tracking: ${err.message}`, 8000);
   } finally {
     camBusy = false;
     camBtn.disabled = false;
   }
 }
 
-function stopCamera({ preservePose = false } = {}) {
+function stopCamera() {
   tracking = false;
-  // Texture Paint can stop the webcam without sending the rig back to idle.
-  // The renderer leaves all tracked bones/expressions untouched while frozen.
-  trackingPoseFrozen = !!preservePose;
+  poseHold = false; // (the painter's Camera button sets it after this)
+  // the loop relaxes the avatar back to its idle pose
   video.srcObject?.getTracks().forEach((t) => t.stop());
   video.srcObject = null;
   setCamUI(false);
-  toast(preservePose ? 'Camera off. Avatar pose frozen.' : 'Camera off.', 2000);
-}
-
-function setVectorPreviewTPose() {
-  // A T-pose is a deliberate pose, so stop tracking and leave the rig frozen there.
-  if (tracking) stopCamera({ preservePose: true });
-  else {
-    trackingPoseFrozen = true;
-    video.srcObject?.getTracks().forEach((t) => t.stop());
-    video.srcObject = null;
-    setCamUI(false);
-  }
-  resetPositionCalibration();
-  if (vrm) {
-    setTrackedTPose(vrm);
-    vrm.scene.updateMatrixWorld(true);
-    frameAvatar();
-  }
-  toast('Avatar moved to a T-pose. Camera remains off.', 3000);
-}
-
-function resetVectorPreviewPosition() {
-  // Reset is deliberately a pose reset, not just a camera zoom reset. Stop
-  // tracking first so the next render frame cannot immediately overwrite it.
-  if (tracking) stopCamera({ preservePose: true });
-  else {
-    trackingPoseFrozen = true;
-    video.srcObject?.getTracks().forEach((t) => t.stop());
-    video.srcObject = null;
-    setCamUI(false);
-  }
-  resetPositionCalibration();
-  if (vrm) {
-    vrm.humanoid?.resetNormalizedPose?.();
-    resetTrackedPose(vrm);
-    vrm.scene.updateMatrixWorld(true);
-    frameAvatar();
-  }
-  resetView();
-  toast('Avatar returned to its original resting pose and view. Camera remains off.', 3500);
+  toast('Camera off.', 2000);
 }
 
 camBtn.addEventListener('click', () => {
@@ -1316,19 +1197,26 @@ function pauseVideos(pause) {
     }
   }
 }
+const drawTrackView = createTrackView($('track-view'));
+const trackBtn = $('btn-track');
+trackBtn.setAttribute('aria-pressed', String(!!settings.trackView));
+trackBtn.addEventListener('click', () => {
+  settings.trackView = !settings.trackView;
+  trackBtn.setAttribute('aria-pressed', String(settings.trackView));
+  persist();
+  toast(settings.trackView ? 'Tracking view on (landmarks only, not in picture-in-picture).' : 'Tracking view off.');
+});
 const freezeBtn = $('btn-freeze');
-function setAnimationsFrozen(paused, { notify = true } = {}) {
-  animsFrozen = !!paused;
+freezeBtn.addEventListener('click', () => {
+  animsFrozen = !animsFrozen;
   freezeBtn.setAttribute('aria-pressed', String(animsFrozen));
   freezeBtn.dataset.icon = animsFrozen ? 'play' : 'pause';
   freezeBtn.title = animsFrozen ? 'Resume animations' : 'Stop all moving textures and props (use it if the model slows down)';
   freezeBtn.setAttribute('aria-label', freezeBtn.title);
   hydrateIcons();
-  pauseVideos(animsFrozen);
-  window.dispatchEvent(new CustomEvent('chameleon-animation-state', { detail: { paused: animsFrozen } }));
-  if (notify) toast(animsFrozen ? 'Animations stopped.' : 'Animations running.');
-}
-freezeBtn.addEventListener('click', () => setAnimationsFrozen(!animsFrozen));
+  if (!animsFrozen) pauseVideos(false);
+  toast(animsFrozen ? 'Animations stopped.' : 'Animations running.');
+});
 
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.1);
@@ -1341,8 +1229,10 @@ renderer.setAnimationLoop(() => {
   }
 
   if (vrm) {
+    if (tposeHold) vrm.humanoid.resetNormalizedPose();
     if (tracking && tracker) {
       tracker.update(video);
+      drawTrackView(tracker, settings.trackView, now);
 
       // Face
       const faceFresh = now - tracker.faceAt < STALE_MS;
@@ -1352,21 +1242,28 @@ renderer.setAnimationLoop(() => {
       applyExpressions(vrm, tracker, faceFresh);
 
       // Body: tracked arms/torso when available, otherwise the arms-down rest pose.
-      if (settings.body && tracker.pose && now - tracker.poseAt < STALE_MS) {
+      if (tposeHold) {
+        // arms and body stay in the T-pose
+      } else if (settings.body && tracker.pose && now - tracker.poseAt < STALE_MS) {
         applyPoseRig(vrm, tracker.pose, settings.hands && tracker.handLm && now - tracker.handsAt < STALE_MS ? tracker.hands : null);
       } else {
         restBody(vrm);
       }
 
       // Fingers
-      if (settings.hands && tracker.handLm && now - tracker.handsAt < STALE_MS) {
+      if (tposeHold) {
+        relaxHands(vrm);
+      } else if (settings.hands && tracker.handLm && now - tracker.handsAt < STALE_MS) {
         applyHandRigs(vrm, tracker.hands, tracker.pose);
       } else {
         relaxHands(vrm);
       }
-    } else if (!trackingPoseFrozen) {
+    } else if (poseHold && !tposeHold) {
+      drawTrackView(null, false, now); // keep the pose the avatar had when the camera was turned off
+    } else {
+      drawTrackView(null, false, now);
       relaxFace(vrm);
-      restBody(vrm);
+      if (!tposeHold) restBody(vrm);
       relaxHands(vrm);
       applyExpressions(vrm, null, false);
     }
@@ -1381,6 +1278,8 @@ renderer.setAnimationLoop(() => {
       vrm.update(dt); // applies look-at -> expressions, spring bones, etc.
     }
   }
+  paintStudio.frame(); // the painter picks and paints against the pose just applied
+  renderer.setRenderTarget(null);
   renderer.render(scene, camera);
   if (needThumb && --needThumb === 0) storeThumb();
 
@@ -1410,4 +1309,4 @@ renderer.setAnimationLoop(() => {
 bootAvatar();
 
 // Test/debug handle: only exists when the page is opened with #debug.
-if (location.hash === '#debug') window.__chameleon = { textures, props, settings, solveArm, get vrm() { return vrm; } };
+if (location.hash === '#debug') window.__chameleon = { textures, props, settings, solveArm, drawTrackView, get vrm() { return vrm; }, get avatarRoot() { return avatarRoot; }, view, applyView, get active() { return active; } };

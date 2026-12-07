@@ -12,10 +12,7 @@ export function saveBlob(blob, name) {
 
 /** Current base image of a texture group (the replacement when there is one) and its pixel size. */
 export function baseOf(g, max = 4096) {
-  const showPaint = g.paintVisible !== false;
-  const img = g.replace
-    ? (showPaint && g.replacePaintCanvas ? g.replacePaintCanvas : g.replace.texture.image)
-    : (showPaint && g.basePaintCanvas ? g.basePaintCanvas : g.map?.image);
+  const img = g.replace?.texture.image ?? g.map?.image;
   const [w0, h0] = img ? sizeOf(img) : [1024, 1024];
   const k = Math.min(1, max / Math.max(w0, h0));
   return { img, w: Math.max(1, Math.round(w0 * k)), h: Math.max(1, Math.round(h0 * k)) };
@@ -24,18 +21,13 @@ export function baseOf(g, max = 4096) {
 /** The texture as it is (replacement or original, no recolour or effect layers), as a PNG canvas. */
 export function textureCanvas(g) {
   const { img, w, h } = baseOf(g);
-  if (img) {
-    const c = bakeImage(img, null, 4096);
-    if (g.paintVisible !== false && g.paintCanvas) c.getContext('2d').drawImage(g.paintCanvas, 0, 0, c.width, c.height);
-    return c;
-  }
+  if (img) return bakeImage(img, null, 4096);
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
   const x = c.getContext('2d');
   x.fillStyle = '#fff';
   x.fillRect(0, 0, w, h);
-  if (g.paintVisible !== false && g.paintCanvas) x.drawImage(g.paintCanvas, 0, 0, w, h);
   return c;
 }
 

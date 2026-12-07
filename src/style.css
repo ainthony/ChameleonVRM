@@ -78,9 +78,6 @@ button { font: inherit; color: inherit; cursor: pointer; margin: 0; padding: 0; 
 .tx.is-hidden .tx-name { text-decoration: line-through; opacity: 0.6; }
 .tx.is-hidden .icon { background: rgba(255, 90, 90, 0.35); }
 .tx-body { display: grid; gap: 10px; padding: 2px 10px 10px; }
-.tx-paint-visibility { display: flex; align-items: center; justify-content: center; gap: 7px; width: 100%; box-sizing: border-box; border: 1px solid rgba(255,255,255,.12) !important; background: rgba(255,255,255,.07) !important; color: var(--ink); }
-.tx-paint-visibility[aria-pressed="false"] { background: rgba(255,90,90,.18) !important; color: #ffd0d0; }
-.tx-paint-visibility svg { width: 15px; height: 15px; }
 .grp { display: grid; gap: 6px; }
 .grp h4 { margin: 0; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink-dim); }
 .fr { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; }
@@ -280,218 +277,34 @@ body.checker {
 .dual-in::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; pointer-events: auto; width: 16px; height: 16px; margin-top: 3px; border-radius: 50%; background: var(--c); border: 2px solid #fff; cursor: grab; }
 .dual-in::-moz-range-thumb { pointer-events: auto; width: 12px; height: 12px; border-radius: 50%; background: var(--c); border: 2px solid #fff; cursor: grab; }
 
-/* ---- UV vector / raster paint editor ---- */
-.ve-backdrop { position: fixed; inset: 0; z-index: 200; display: grid; place-items: stretch; background: rgba(4, 8, 13, .82); color: #eef3f8; }
-.ve-window { width: 100%; height: 100%; min-height: 0; display: flex; flex-direction: column; overflow: hidden; background: #151c25; color: #eef3f8; }
-.ve-header { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; border-bottom: 1px solid rgba(255,255,255,.12); background: #1d2631; }
-.ve-header h2 { margin: 0; font-size: 16px; font-weight: 650; }
-.ve-header h2 small { color: #aab7c5; font-weight: 400; font-size: 12px; margin-left: 8px; }
-.ve-header-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; min-width: 0; }
-.ve-header-actions button { border: 1px solid rgba(255,255,255,.14); border-radius: 7px; padding: 7px 10px; background: #354252; color: #f4f7fa; font-size: 11px; }
-.ve-header-actions .ve-camera-toggle.is-active { background: #226c53; border-color: #61c79d; }
-.ve-header-actions .ve-camera-toggle:not(.is-active) { background: #674b3a; border-color: #b78a67; }
-.ve-header-actions .ve-animation-toggle.is-active { background: #674b3a; border-color: #d2a16f; }
-.ve-header-actions .ve-animation-toggle:not(.is-active) { background: #226c53; border-color: #61c79d; }
-.ve-header-actions .ve-tpose { background: #66548f; border-color: #a996dc; }
-.ve-header-actions .ve-close { padding: 5px 10px; font-size: 20px; }
-.ve-header-actions button:disabled { opacity: .55; cursor: wait; }
-.ve-close { width: 34px; height: 34px; border: 0; border-radius: 8px; background: rgba(255,255,255,.09); color: inherit; font-size: 24px; line-height: 1; }
-.ve-toolbar { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 8px 12px; border-bottom: 1px solid rgba(255,255,255,.1); background: #202a36; }
-.ve-toolbar button, .ve-export-actions button, .ve-layer-actions button, .ve-panel-group > button { border: 1px solid rgba(255,255,255,.13); border-radius: 7px; padding: 7px 10px; background: #354252; color: #f4f7fa; font-size: 12px; }
-.ve-tools { display: flex; gap: 4px; }
-.ve-tools button { min-width: 34px; height: 32px; padding: 4px 8px; font-weight: 600; }
-.ve-tools button.is-active { background: #247bd0; border-color: #6db7ff; }
-.ve-quick-action { flex: none; white-space: nowrap; }
-.ve-quick-action:disabled { opacity: .4; cursor: not-allowed; }
-.ve-toolbar-sep { width: 1px; height: 25px; margin: 0 3px; background: rgba(255,255,255,.17); }
-.ve-toggle { display: inline-flex; align-items: center; gap: 5px; padding: 0 5px; font-size: 11px; color: #d8e1ea; white-space: nowrap; }
-.ve-toggle input { accent-color: #4a9df0; }
-.ve-zoom { display: flex !important; flex-direction: row !important; align-items: center; gap: 7px !important; margin-left: auto; color: #d8e1ea; font-size: 11px !important; white-space: nowrap; }
-.ve-zoom input { width: 100px; }
-.ve-zoom-value { min-width: 34px; font-variant-numeric: tabular-nums; }
-.ve-main { display: flex; flex: 1; min-height: 0; overflow: hidden; }
-.ve-textures-dock { flex: 0 0 clamp(220px, 18vw, 300px); width: clamp(220px, 18vw, 300px); min-width: 220px; min-height: 0; overflow: hidden; border-right: 1px solid rgba(255,255,255,.12); background: #111922; position: relative; z-index: 1; }
-.ve-textures-dock[hidden] { display: none !important; }
-#panel-textures.ve-textures-docked { position: relative !important; inset: auto !important; transform: none !important; width: 100% !important; height: 100% !important; min-height: 0 !important; max-height: none !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; z-index: auto !important; }
-#panel-textures.ve-textures-docked > .scroll { min-height: 0; max-height: none; }
-.ve-model-panel { flex: 0 1 clamp(320px, 27vw, 440px); width: clamp(320px, 27vw, 440px); min-width: 300px; min-height: 0; display: flex; flex-direction: column; border-right: 1px solid rgba(255,255,255,.12); background: #101820; overflow: hidden; }
-.ve-model-panel[hidden] { display: none; }
-.ve-model-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; padding: 8px 10px; background: #1d2631; color: #c9d5df; font-size: 10px; letter-spacing: .06em; }
-.ve-model-head span { color: #8fa0b1; font-size: 10px; letter-spacing: 0; }
-.ve-model-canvas-wrap { position: relative; flex: 1; min-height: 0; overflow: hidden; background: #19242c; }
-#stage.ve-in-preview { position: absolute; inset: 0 !important; width: 100% !important; height: 100% !important; display: block; touch-action: none; }
-.ve-surface-overlay { position: absolute; inset: 0; z-index: 4; display: block; width: 100%; height: 100%; pointer-events: none; touch-action: none; }
-.ve-stage { position: relative; flex: 1 1 460px; min-width: 320px; min-height: 0; overflow: hidden; display: flex; flex-direction: column; background-color: #252e39; background-image: linear-gradient(45deg,#303b48 25%,transparent 25%),linear-gradient(-45deg,#303b48 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#303b48 75%),linear-gradient(-45deg,transparent 75%,#303b48 75%); background-size: 24px 24px; background-position: 0 0,0 12px,12px -12px,-12px 0; }
-.ve-stage-head { flex: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 7px 10px; background: rgba(22,30,40,.92); border-bottom: 1px solid rgba(255,255,255,.12); }
-.ve-stage-head strong { color: #dbe5ee; font-size: 10px; letter-spacing: .08em; }
-.ve-stage-head button { border: 1px solid rgba(255,255,255,.16); border-radius: 7px; padding: 6px 9px; background: #354252; color: #f4f7fa; font-size: 11px; }
-.ve-stage-head button.is-active { background: #226ca5; border-color: #64b3ed; }
-.ve-preview-note { color: #aab8c5; font-size: 10px; }
-.ve-canvas-holder { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; padding: 0; cursor: grab; touch-action: none; }
-.ve-canvas-holder.is-panning { cursor: grabbing; }
-.ve-canvas-holder > canvas { position: absolute; flex: none; padding: 0; margin: 0; background: rgba(0,0,0,.25); box-shadow: 0 8px 28px rgba(0,0,0,.35); }
-.ve-canvas { display: block; max-width: none; touch-action: none; background: white; }
-.ve-guide-toggle.is-active, .ve-textures-toggle.is-active { background: #226ca5 !important; border-color: #64b3ed !important; }
-.draw-mask-btn { display: block; box-sizing: border-box; width: 100%; min-width: 0; flex: none; margin: 6px 0 2px; padding: 7px 10px !important; font-size: 12px !important; text-align: center; background: #76539a !important; color: #fff !important; border-radius: 7px; white-space: nowrap; }
-.draw-mask-btn:hover { filter: brightness(1.12); }
-.ve-side { flex: none; width: 260px; min-height: 0; overflow: auto; border-left: 1px solid rgba(255,255,255,.12); background: #1b242e; padding: 12px; display: grid; align-content: start; gap: 14px; }
-.ve-panel-group { display: grid; gap: 8px; min-width: 0; }
-.ve-panel-group h3 { margin: 0; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: #aebbc9; }
-.ve-layer-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
-.ve-layer-actions button { min-width: 0; padding: 5px 4px; font-size: 10px; }
-.ve-layer-actions button:disabled { opacity: .35; }
-.ve-layer-list { display: grid; gap: 4px; max-height: 220px; overflow: auto; }
-.ve-layer { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; border: 1px solid transparent; border-radius: 7px; padding: 4px 5px; background: rgba(255,255,255,.06); color: #e8eef4; text-align: left; }
-.ve-layer.is-active { border-color: #4b9ee9; background: rgba(44,129,207,.22); }
-.ve-source-layer { border-style: dashed; background: rgba(255,255,255,.035); }
-.ve-source-layer .ve-layer-name { font-weight: 600; }
-.ve-source-layer small { color: #c0a8df; }
-.ve-layer-select { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; border: 0; padding: 4px 3px; background: transparent; color: inherit; text-align: left; }
-.ve-layer-vis, .ve-layer-lock { flex: none; min-width: 28px; height: 25px; padding: 0 5px; border: 1px solid rgba(255,255,255,.1); border-radius: 6px; background: rgba(255,255,255,.06); color: #c1d0dd; cursor: pointer; font-size: 10px; }
-.ve-layer-lock { text-align: center; font-size: 11px; }
-.ve-layer-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
-.ve-layer small { color: #9eabba; font-size: 10px; }
-.ve-side .ve-field { display: grid; gap: 4px; color: #c5d0da; font-size: 11px; }
-.ve-side .ve-field input[type="range"] { width: 100%; }
-.ve-side input[type="color"] { width: 100%; height: 30px; border: 1px solid rgba(255,255,255,.15); border-radius: 6px; background: transparent; }
-.ve-side .ve-check { display: flex; align-items: center; gap: 6px; color: #c5d0da; font-size: 11px; }
-.ve-side input[type="checkbox"] { accent-color: #4a9df0; }
-.ve-number { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid rgba(255,255,255,.15); border-radius: 6px; background: rgba(255,255,255,.07); color: #eef3f8; }
-.ve-range-row { display: flex; align-items: center; gap: 8px; }
-.ve-range-row input[type=range] { flex: 1; min-width: 0; width: auto; }
-.ve-width-number { width: 54px; flex: none; }
-.ve-mask-toggle.is-active { background: #8e5bb9 !important; border-color: #c79be7 !important; }
-.ve-danger { background: rgba(194,65,65,.18) !important; color: #ffb3b3 !important; border: 1px solid rgba(255,100,100,.25) !important; }
-.ve-danger:disabled { opacity: .35; }
-.ve-help { margin: 0; color: #a8b6c4; font-size: 10px; line-height: 1.4; }
-.ve-footer { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border-top: 1px solid rgba(255,255,255,.12); background: #1d2631; }
-.ve-status { min-width: 0; color: #aebbc8; font-size: 11px; }
-.ve-export-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-.ve-export-actions button { background: #2e6595; }
-.ve-export-actions button:hover, .ve-toolbar button:hover, .ve-layer-actions button:hover { filter: brightness(1.15); }
-@media (max-width: 1100px) {
-  .ve-textures-dock { flex-basis: 220px; width: 220px; min-width: 200px; }
-  .ve-model-panel { flex-basis: 300px; width: 300px; min-width: 280px; }
-  .ve-stage { min-width: 260px; }
-  .ve-side { width: 220px; }
-}
-@media (max-width: 760px) {
-  .ve-toolbar { gap: 4px; padding: 6px; }
-  .ve-toolbar-sep { display: none; }
-  .ve-zoom { margin-left: 4px; }
-  .ve-zoom input { width: 65px; }
-  .ve-side { width: 205px; padding: 9px; }
-  .ve-canvas-holder { padding: 0; }
-  .ve-footer { align-items: flex-start; flex-direction: column; }
-}
-@media (max-width: 560px) {
-  .ve-textures-dock { flex: 0 0 180px; width: 100%; min-width: 0; height: 180px; }
-  #panel-textures.ve-textures-docked { width: 100% !important; height: 100% !important; }
-  .ve-header { padding: 8px 10px; align-items: flex-start; }
-  .ve-header-actions { max-width: 72%; gap: 4px; }
-  .ve-header-actions button { padding: 6px 7px; font-size: 10px; }
-  .ve-main { flex-direction: column; }
-  .ve-model-panel { flex: 0 0 25%; width: 100%; min-height: 110px; border-right: 0; border-bottom: 1px solid rgba(255,255,255,.12); }
-  .ve-stage { flex: 1; min-height: 170px; }
-  .ve-side { width: auto; max-height: 34%; border-left: 0; border-top: 1px solid rgba(255,255,255,.12); grid-template-columns: 1fr 1fr; gap: 10px; }
-  .ve-panel-group:first-child { grid-row: span 2; }
-  .ve-layer-list { max-height: 115px; }
-  .ve-tools button { min-width: 29px; padding: 4px 6px; }
-  .ve-export-actions { width: 100%; }
-  .ve-export-actions button { flex: 1; }
-}
+/* Tracking view: landmarks only, in a corner box. Not part of the avatar canvas, so picture-in-picture never shows it. */
+#track-view { position: fixed; left: 12px; bottom: 12px; width: min(260px, 40vw); border-radius: 10px; border: 1px solid var(--panel-line); z-index: 5; pointer-events: none; }
+#track-view[hidden] { display: none; }
 
-/* Split editor layout hardening: the original floating Textures panel must become a true flex dock. */
-.ve-main { position: relative; display: flex; flex: 1 1 auto; width: 100%; min-width: 0; min-height: 0; overflow: hidden; align-items: stretch; }
-.ve-textures-dock { flex: 0 0 clamp(220px, 17vw, 290px); width: clamp(220px, 17vw, 290px); min-width: 0; max-width: 30vw; min-height: 0; overflow: hidden; position: relative; inset: auto; z-index: 1; }
-.ve-textures-dock[hidden] { display: none !important; }
-.ve-textures-dock > #panel-textures.ve-textures-docked {
-  display: flex !important; flex: 1 1 auto !important; flex-direction: column !important;
-  position: relative !important; inset: auto !important; left: auto !important; right: auto !important; top: auto !important; bottom: auto !important;
-  transform: none !important; width: 100% !important; min-width: 0 !important; max-width: none !important;
-  height: 100% !important; min-height: 0 !important; max-height: none !important; margin: 0 !important;
-  box-sizing: border-box !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important;
-  z-index: auto !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important;
-}
-.ve-textures-dock > #panel-textures.ve-textures-docked > #tx-list { flex: 1 1 auto; min-height: 0; max-height: none; overflow: auto; }
-.ve-model-panel { flex: 0 1 clamp(300px, 27vw, 420px); width: clamp(300px, 27vw, 420px); min-width: 280px; max-width: 38vw; min-height: 0; }
-.ve-model-canvas-wrap { min-width: 0; min-height: 0; }
-#stage.ve-in-preview { position: absolute !important; inset: 0 !important; width: 100% !important; height: 100% !important; max-width: none !important; max-height: none !important; }
-.ve-stage { flex: 1 1 0; min-width: 280px; min-height: 0; }
-.ve-side { flex: 0 0 250px; width: 250px; min-width: 220px; }
-.ve-canvas-holder { overscroll-behavior: contain; }
-@media (max-width: 1250px) {
-  .ve-textures-dock { flex-basis: 210px; width: 210px; }
-  .ve-model-panel { flex-basis: 280px; width: 280px; min-width: 250px; }
-  .ve-side { flex-basis: 220px; width: 220px; min-width: 205px; }
-  .ve-stage { min-width: 230px; }
-}
-@media (max-width: 980px) {
-  .ve-model-panel { flex-basis: 220px; width: 220px; min-width: 200px; }
-  .ve-textures-dock { flex-basis: 190px; width: 190px; }
-  .ve-side { flex-basis: 200px; width: 200px; min-width: 190px; }
-  .ve-stage { min-width: 200px; }
-}
+/* Texture painting: the Texture Studio page fills the window while it is open */
+.tx .paint-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 
-.ve-brush-panel .ve-brush-preset { width: 100%; min-width: 0; padding: 7px 8px; border: 1px solid rgba(255,255,255,.16); border-radius: 7px; background: #263342; color: #f2f6fa; font: inherit; font-size: 11px; }
-.ve-brush-preview { display: block; width: 100%; max-height: 94px; object-fit: contain; padding: 6px; box-sizing: border-box; border: 1px solid rgba(255,255,255,.12); border-radius: 7px; background-color: #101820; background-image: linear-gradient(45deg,#26313b 25%,transparent 25%),linear-gradient(-45deg,#26313b 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#26313b 75%),linear-gradient(-45deg,transparent 75%,#26313b 75%); background-size: 14px 14px; background-position: 0 0,0 7px,7px -7px,-7px 0; }
-.ve-brush-panel .ve-brush-import, .ve-brush-panel .ve-brush-remove, .ve-brush-panel .ve-brush-starter-install { width: 100%; }
-.ve-brush-panel .ve-brush-starter-install { background: #276b9d !important; border: 1px solid rgba(117,190,245,.42) !important; font-weight: 650; }
-.ve-brush-panel .ve-brush-download { display: block; width: 100%; padding: 3px 2px; color: #8fc9ff; font-size: 11px; text-align: center; text-decoration: underline; text-underline-offset: 2px; }
-.ve-brush-panel .ve-brush-download:hover { color: #c0e4ff; }
-.ve-brush-panel .ve-brush-starter-install:disabled { opacity: .55; cursor: wait; }
-.ve-brush-panel .ve-brush-remove { border-color: rgba(221,105,105,.4); background: rgba(160,57,57,.2); }
-.ve-brush-panel .ve-brush-status { overflow-wrap: anywhere; }
-.ve-mask-gray-row { display: flex; align-items: center; gap: 8px; }
-.ve-mask-gray-row input[type=range] { flex: 1; min-width: 0; }
-.ve-mask-gray-preview { flex: none; width: 26px; height: 26px; border: 1px solid rgba(255,255,255,.5); border-radius: 5px; box-shadow: 0 0 0 1px rgba(0,0,0,.3); }
+/* ---- Texture paint: the call-to-action buttons, and the textures panel while it sits inside the painter ---- */
+button.paint-cta, .panel button.paint-cta, #paintui button.paint-cta {
+  position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 9px 16px; border: 0; border-radius: 999px;
+  font-weight: 700; font-size: 13px; letter-spacing: .01em; color: #fff; cursor: pointer;
+  background: linear-gradient(120deg, #ff3d9a, #ff8a3d 45%, #ffd23d 70%, #35d6ff);
+  background-size: 220% 100%; animation: paint-cta-flow 6s linear infinite;
+  box-shadow: 0 0 0 2px rgba(255,255,255,.25) inset, 0 4px 18px rgba(255,80,160,.45), 0 0 26px rgba(53,214,255,.3);
+  text-shadow: 0 1px 2px rgba(0,0,0,.45); transition: transform .12s, box-shadow .12s;
+}
+button.paint-cta:hover, .panel button.paint-cta:hover, #paintui button.paint-cta:hover { transform: translateY(-1px) scale(1.03); box-shadow: 0 0 0 2px rgba(255,255,255,.4) inset, 0 6px 24px rgba(255,80,160,.6), 0 0 34px rgba(53,214,255,.45); }
+button.paint-cta.small, .panel button.paint-cta.small, #paintui button.paint-cta.small { padding: 5px 11px; font-size: 12px; justify-self: start; }
+button.paint-cta.now, .panel button.paint-cta.now, #paintui button.paint-cta.now { animation: none; background: #1b8a5a; box-shadow: 0 0 0 2px rgba(255,255,255,.3) inset, 0 0 14px rgba(60,220,150,.5); }
+button.paint-cta:disabled { filter: grayscale(.8) brightness(.8); box-shadow: none; animation: none; cursor: default; }
+@keyframes paint-cta-flow { to { background-position: 220% 0; } }
+@media (prefers-reduced-motion: reduce) { button.paint-cta { animation: none !important; } }
+#panel-textures.in-paint { box-sizing: border-box; min-width: 0; overflow-x: hidden; position: static; width: auto; max-height: none; height: 100%; flex: 1; min-height: 0; border: 0; border-radius: 0; box-shadow: none; background: transparent; backdrop-filter: none; -webkit-backdrop-filter: none; transform: none; }
+#panel-textures.in-paint > header .x, #panel-textures.in-paint > header button[aria-label*="lose"] { display: none; }
 
-
-/* User-resizable boundary between the live avatar and UV drawing canvas. */
-.ve-model-splitter {
-  position: relative; z-index: 3; flex: 0 0 9px; width: 9px; min-width: 9px;
-  display: flex; align-items: center; justify-content: center;
-  cursor: col-resize; touch-action: none; user-select: none;
-  background: rgba(255,255,255,.035); border-left: 1px solid rgba(255,255,255,.10);
-  border-right: 1px solid rgba(0,0,0,.25); color: rgba(255,255,255,.48);
-}
-.ve-model-splitter span { pointer-events: none; font-size: 16px; line-height: 1; transform: scaleY(1.5); }
-.ve-model-splitter:hover, .ve-model-splitter:focus-visible, .ve-model-splitter.is-dragging {
-  background: rgba(29,139,255,.28); color: #fff; outline: none;
-}
-.ve-model-splitter:focus-visible { box-shadow: inset 0 0 0 1px rgba(125,190,255,.9); }
-body.ve-resizing-split { cursor: col-resize !important; user-select: none !important; }
-body.ve-resizing-split * { cursor: col-resize !important; user-select: none !important; }
-@media (max-width: 560px) {
-  .ve-model-splitter {
-    flex: 0 0 9px; width: 100%; min-width: 0; height: 9px; min-height: 9px;
-    cursor: row-resize; border: 0; border-top: 1px solid rgba(255,255,255,.10);
-    border-bottom: 1px solid rgba(0,0,0,.25);
-  }
-  .ve-model-splitter span { transform: none; }
-  body.ve-resizing-split, body.ve-resizing-split * { cursor: row-resize !important; }
-}
-
-
-/* Texture Paint symmetry axes and direct 3D surface painting controls. */
-.ve-symmetry-controls {
-  flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
-  min-height: 34px; padding: 5px 10px; color: #dbe5ee;
-  background: #202a36; border-bottom: 1px solid rgba(255,255,255,.10);
-}
-.ve-symmetry-controls > strong { margin-right: 2px; color: #aebdca; font-size: 10px; letter-spacing: .08em; }
-.ve-axis-field { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: #e7eef5; }
-.ve-axis-field span { display: inline-grid; place-items: center; width: 19px; height: 19px; border-radius: 5px; font-weight: 800; }
-.ve-axis-x span { background: rgba(0,220,255,.18); color: #00dcff; }
-.ve-axis-y span { background: rgba(255,200,87,.18); color: #ffc857; }
-.ve-axis-field input { box-sizing: border-box; width: 86px; height: 25px; min-width: 0; border: 1px solid rgba(255,255,255,.16); border-radius: 6px; padding: 3px 6px; background: #111a24; color: #f4f8fc; font: inherit; font-variant-numeric: tabular-nums; }
-.ve-axis-field small { color: #93a5b6; font-size: 10px; }
-.ve-axis-hint { color: #96a8b8; font-size: 10px; }
-.ve-surface-paint-toggle.is-active { background: #a65d24 !important; border-color: #ffbd73 !important; color: #fff !important; }
-.ve-canvas { cursor: crosshair; }
-.ve-canvas[style*="cursor: default"] { cursor: default; }
-.ve-canvas[style*="cursor: text"] { cursor: text; }
-@media (max-width: 720px) {
-  .ve-symmetry-controls { gap: 6px; }
-  .ve-axis-hint { flex-basis: 100%; padding-left: 2px; }
-}
+#panel-textures.in-paint * { min-width: 0; max-width: 100%; box-sizing: border-box; }
+.tx-cats { display: flex; gap: 4px; flex-wrap: wrap; padding: 6px 12px 2px; }
+.tx-cat { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 999px; border: 1px solid rgba(255,255,255,.2); background: transparent; color: inherit; font-size: 12px; cursor: pointer; }
+.tx-cat small { opacity: .65; font-size: 11px; }
+.panel .tx-cats .tx-cat.on, .tx-cat.on { background: rgba(255,255,255,.92); color: #14211c; border-color: transparent; font-weight: 600; }
+.pr-hint { margin: 6px 0; font-size: 12px; opacity: .75; }

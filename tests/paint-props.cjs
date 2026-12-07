@@ -1,0 +1,40 @@
+const { chromium } = require('playwright'); // node tests/paint-props.cjs <model.vrm>   (dev server: npx vite --port 5180)
+(async () => {
+  const browser = await chromium.launch({ args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+  const page = await (await browser.newContext({ viewport: { width: 1500, height: 900 } })).newPage();
+  page.on('pageerror', (e) => console.log('[pageerror]', e.message));
+  page.on('console', (m) => { if (m.type() === 'error') console.log('[c]', m.text().slice(0, 300)); });
+  await page.addInitScript(() => { try { localStorage.setItem('chameleon-prefs', JSON.stringify({ skipExportNote: true })); } catch {} });
+  await page.goto('http://127.0.0.1:5180/#debug');
+  await page.setInputFiles('#pick-vrm', process.argv[2]);
+  await page.waitForFunction(() => window.__chameleon?.vrm && window.__chameleon.textures.groups.length, null, { timeout: 120000 });
+  await page.waitForTimeout(1200);
+  await page.evaluate(async () => {
+    const c = document.createElement('canvas'); c.width = c.height = 256; const g = c.getContext('2d'); g.fillStyle = '#3a7bd5'; g.fillRect(0, 0, 256, 256); g.fillStyle = '#fff'; g.fillRect(40, 40, 176, 176);
+    const blob = await new Promise((r) => c.toBlob(r, 'image/png'));
+    await window.__chameleon.props.add(new File([blob], 'sign.png', { type: 'image/png' }));
+  });
+  await page.click('#btn-textures');
+  await page.click('.tx-cat:has-text("Props")');
+  await page.evaluate(() => { const c = window.__chameleon; const g = c.textures.groups.find((x) => x.prop); g.open = true; c.textures.emit(); });
+  await page.screenshot({ path: '/tmp/claude-0/p_panel.png' });
+  await page.click('button.paint-cta');
+  await page.waitForFunction(() => window.__paint && document.querySelector('#paintui:not([hidden])'), null, { timeout: 120000 });
+  await page.waitForTimeout(2000);
+  const ids = await page.evaluate(() => window.studio.materialList().map((m) => m.id));
+  console.log('materials', ids.length, ids.filter((x) => x.startsWith('prop:')));
+  const pid = ids.find((x) => x.startsWith('prop:'));
+  console.log('prop group', await page.evaluate(() => window.__chameleon.textures.groups.filter((g) => g.prop).map((g) => g.label)));
+  console.log('base', await page.evaluate(() => { const h = window.__paintHost; const m = window.__chameleon.props.props[0].materials[0]; const im = m.map?.image; const b = h.config.baseImage('prop:1:0'); return { hasMap: !!m.map, img: im && im.constructor.name, w: im && (im.naturalWidth ?? im.width), base: b && b.constructor.name }; }));
+  await page.screenshot({ path: '/tmp/claude-0/p_list.png' });
+  await page.waitForTimeout(800);
+  const b = await (await page.$('#board')).boundingBox();
+  await page.mouse.move(b.x + b.width * 0.3, b.y + b.height * 0.5); await page.mouse.down(); await page.mouse.move(b.x + b.width * 0.7, b.y + b.height * 0.5, { steps: 12 }); await page.mouse.up();
+  await page.waitForTimeout(500);
+  console.log('target', await page.evaluate((id) => { const t = window.studio.targetOf(id); if (!t) return 'no target'; const d = t.readbackPaint(); let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i]) n++; const fx = window.__chameleon.props.props[0].materials[0].userData.fx; return { n, live: fx.uPaintOn.value }; }, pid));
+  await page.screenshot({ path: '/tmp/claude-0/p_open.png' });
+  await page.click('#done'); await page.waitForTimeout(3500);
+  console.log('prop painted', await page.evaluate(() => { const p = window.__chameleon.props.props[0]; const fx = p.materials[0].userData.fx; return { on: fx.uPaintOn.value, premul: fx.uPaintPremul.value, painted: !!window.__chameleon.textures.groups.find((g) => g.prop).paintCanvas }; }));
+  await page.screenshot({ path: '/tmp/claude-0/p_closed.png' });
+  await browser.close();
+})();

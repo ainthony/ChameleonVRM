@@ -51,37 +51,13 @@ vec3 grade( vec3 c ) {
   return max( c, 0.0 ) * uLightTint * uLightGain;
 }`;
 
-/** A plain image material for props: flat like the avatar, and graded by the same Lighting settings. */
 /**
- * Material for props (image planes and 3D model parts): unlit, with the whole-model lighting grade, plus an
- * optional recolour. `hsl` is a { value: Vector3(hue radians, saturation x, lightness +/-) } shared by a prop's materials.
+ * Material for props (image planes and 3D model parts): exactly the avatar's flat material, so every texture edit
+ * and effect (recolour, colorize, replace, opacity, effect layers, paint) works on props too, and the whole-model
+ * lighting grade applies.
  */
-export function makePropMaterial(texture, { hsl, color = 0xffffff, side = THREE.DoubleSide, transparent = true, alphaTest = 0.01, vertexColors = false } = {}) {
-  const uHsl = hsl ?? { value: new THREE.Vector3(0, 1, 0) };
-  const m = new THREE.MeshBasicMaterial({ map: texture, color, transparent, alphaTest, side, vertexColors });
-  m.userData.uHsl = uHsl;
-  m.onBeforeCompile = (shader) => {
-    Object.assign(shader.uniforms, lighting);
-    shader.uniforms.uHsl = uHsl;
-    shader.fragmentShader = shader.fragmentShader
-      .replace('#include <opaque_fragment>', 'outgoingLight = grade( recolor( outgoingLight ) );\n#include <opaque_fragment>')
-      .replace(
-        '#include <common>',
-        `#include <common>\n${LIGHT_GLSL}
-uniform vec3 uHsl;
-vec3 recolor( vec3 c ) {
-  if ( uHsl.x == 0.0 && uHsl.y == 1.0 && uHsl.z == 0.0 ) return c;
-  float cs = cos( uHsl.x ), sn = sin( uHsl.x );
-  vec3 k = vec3( 0.57735026 );
-  c = c * cs + cross( k, c ) * sn + k * dot( k, c ) * ( 1.0 - cs );
-  c = mix( vec3( dot( c, vec3( 0.2126, 0.7152, 0.0722 ) ) ), c, uHsl.y );
-  c = uHsl.z > 0.0 ? mix( c, vec3( 1.0 ), uHsl.z ) : c * ( 1.0 + uHsl.z );
-  return clamp( c, 0.0, 1.0 );
-}`
-      );
-  };
-  m.customProgramCacheKey = () => 'prop-lit-v2';
-  return m;
+export function makePropMaterial(texture, { color = 0xffffff, side = THREE.DoubleSide, transparent = true, alphaTest = 0.01, vertexColors = false } = {}) {
+  return makeFlat({ map: texture, color, side, transparent, alphaTest, depthWrite: true, vertexColors });
 }
 
 // Shared so a resize only has to touch one object.
@@ -106,6 +82,7 @@ function makeFlat(original) {
     transparent: original.transparent,
     alphaTest: original.alphaTest,
     depthWrite: original.depthWrite,
+    vertexColors: !!original.vertexColors,
   });
   m.name = original.name;
   m.userData.gltfMaterial = original.userData?.gltfMaterial;
@@ -115,8 +92,9 @@ function makeFlat(original) {
     uBaseAlpha: { value: 1 }, // opacity of a replacement texture
     uHsl: { value: new THREE.Vector3(0, 1, 0) }, // per-texture recolour: hue (radians), saturation x, lightness +/-
     uTint: { value: new THREE.Vector3(0, 0, 0) }, // colorize: hue 0..1, saturation 0..1, amount (0 = off)
-    uPaint: { value: whiteTexture() }, // transparent vector / brush artwork in UV space
+    uPaint: { value: whiteTexture() }, // transparent texture-paint overlay in UV space (from the Texture Studio)
     uPaintOn: { value: 0 },
+    uPaintPremul: { value: 0 }, // 1: the painter's own texture (premultiplied linear); 0: the saved picture
   };
   for (let i = 0; i < MAX_LAYERS; i++) {
     fx[`uLayer${i}`] = { value: whiteTexture() };
@@ -124,7 +102,6 @@ function makeFlat(original) {
     fx[`uOn${i}`] = { value: 0 };
     fx[`uMode${i}`] = { value: 0 }; // 0 = UV, 1 = screen
     fx[`uHasMask${i}`] = { value: 0 };
-    fx[`uInvertMask${i}`] = { value: 0 };
     fx[`uAlpha${i}`] = { value: 1 };
   }
   m.userData.fx = fx;
@@ -139,9 +116,12 @@ function makeFlat(original) {
       Object.assign(shader.uniforms, fx);
       const range = [...Array(MAX_LAYERS).keys()];
       const decls = range
-        .map((i) => `uniform sampler2D uLayer${i}; uniform sampler2D uMask${i}; uniform float uOn${i}; uniform float uMode${i}; uniform float uHasMask${i}; uniform float uInvertMask${i}; uniform float uAlpha${i};`)
+        .map((i) => `uniform sampler2D uLayer${i}; uniform sampler2D uMask${i}; uniform float uOn${i}; uniform float uMode${i}; uniform float uHasMask${i}; uniform float uAlpha${i};`)
         .join('\n');
-      common += `\nuniform vec2 uRes;\nuniform float uBaseAlpha;\nuniform vec3 uHsl;\nuniform vec3 uTint;\nuniform sampler2D uPaint;\nuniform float uPaintOn;
+      common += `\nuniform vec2 uRes;\nuniform float uBaseAlpha;\nuniform vec3 uHsl;\nuniform vec3 uTint;
+uniform sampler2D uPaint;
+uniform float uPaintOn;
+uniform float uPaintPremul;
 vec3 colorize( vec3 c ) {
   // Hue and saturation from the tint, lightness from the texture. Lightness is judged in roughly sRGB (sqrt),
   // and HSL to RGB uses the branch-free form, so this stays a handful of cheap maths per pixel.
@@ -167,11 +147,9 @@ vec3 recolor( vec3 c ) {
          if ( uOn${i} > 0.5 ) {
            vec2 uv${i} = uMode${i} > 0.5 ? screenUv : vMapUv;
            vec4 layer${i} = texture2D( uLayer${i}, uv${i} );
-           vec4 maskSample${i} = texture2D( uMask${i}, vMapUv );
            float k${i} = uHasMask${i} > 0.5
-             ? clamp( dot( maskSample${i}.rgb, vec3( 0.2126, 0.7152, 0.0722 ) ) * maskSample${i}.a, 0.0, 1.0 )
+             ? clamp( dot( texture2D( uMask${i}, vMapUv ).rgb, vec3( 0.2126, 0.7152, 0.0722 ) ), 0.0, 1.0 )
              : 1.0;
-           if ( uHasMask${i} > 0.5 && uInvertMask${i} > 0.5 ) k${i} = 1.0 - k${i};
            col = mix( col, layer${i}.rgb, k${i} * layer${i}.a * uAlpha${i} );
          }`
         )
@@ -185,14 +163,14 @@ vec3 recolor( vec3 c ) {
          vec2 screenUv = vec2( gl_FragCoord.x / uRes.x, 1.0 - gl_FragCoord.y / uRes.y );
          ${blend}
          float outAlpha = baseS.a * uBaseAlpha;
-         if ( uPaintOn > 0.5 ) { vec4 paintS = texture2D( uPaint, vMapUv ); col = mix( col, paintS.rgb, paintS.a ); outAlpha = paintS.a + outAlpha * ( 1.0 - paintS.a ); }
+         if ( uPaintOn > 0.5 ) { vec4 paintS = texture2D( uPaint, vMapUv ); vec3 paintRgb = uPaintPremul > 0.5 ? paintS.rgb / max( paintS.a, 0.0001 ) : paintS.rgb; col = mix( col, paintRgb, paintS.a ); outAlpha = paintS.a + outAlpha * ( 1.0 - paintS.a ); }
          diffuseColor.rgb *= col;
          diffuseColor.a *= outAlpha;`
       );
     }
     shader.fragmentShader = frag.replace('#include <common>', `#include <common>\n${common}`);
   };
-  m.customProgramCacheKey = () => (m.map ? 'flat-fx-v10-mask-invert-alpha-paint' : 'flat-plain-v2');
+  m.customProgramCacheKey = () => (m.map ? 'flat-fx-v9-paint' : 'flat-plain-v2');
   return m;
 }
 

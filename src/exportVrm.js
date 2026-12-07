@@ -5,7 +5,6 @@ import { parseGlb, buildGlb, BinWriter, mergeGltf } from './glb.js';
 import { bakeImage, bakeLayered, canvasPng, hslActive, recolorLinear } from './recolor.js';
 import { MAX_LAYERS } from './flatMaterial.js';
 import { colorizeColor, recolorColor, tintActive, tintHs } from './textures.js';
-import { hasPaint } from './vectorPaint.js';
 
 /**
  * Export the current avatar as a .vrm that already contains the texture replacements and the props.
@@ -29,10 +28,12 @@ export async function exportVrm({ file, vrm, textures, props, options = {}, onSt
   await bakeTextures({ json, writer, textures, isVrm0, notes, options });
 
   const items = options.props?.items ?? {};
-  const placed = options.props === false ? [] : props.props.filter((p) => p.visible && p.opacity > 0 && items[p.id]?.include !== false);
+  const propGroups = (p) => textures.groups.filter((g) => g.prop === p);
+  // a prop whose only texture is hidden is left out; a model prop just loses its hidden parts
+  const placed = options.props === false ? [] : props.props.filter((p) => p.visible && p.opacity > 0 && items[p.id]?.include !== false && !(propGroups(p).length && propGroups(p).every((g) => g.hidden)));
   if (placed.length) {
     onStatus('Adding props…');
-    await addProps({ json, writer, vrm, props, placed, notes, names: Object.fromEntries(placed.map((p) => [p.id, items[p.id]?.name || propDefaultName(p)])) });
+    await addProps({ json, writer, vrm, props, textures, placed, notes, names: Object.fromEntries(placed.map((p) => [p.id, items[p.id]?.name || propDefaultName(p)])) });
   }
 
   const out = buildGlb(json, writer.finish());
@@ -49,14 +50,14 @@ export function editsOf(g) {
     colorize: tintActive(g.tint),
     opacity: g.opacity < 1 || (!!g.replace && g.replaceOpacity < 1),
     hidden: g.hidden,
+    paint: !!g.paintCanvas && g.paintVisible !== false,
     layers: on.filter((l) => l.mode === 'uv'),
     screenLayers: on.filter((l) => l.mode !== 'uv'),
-    paint: hasPaint(g.paintData) || hasPaint(g.basePaintData) || hasPaint(g.replacePaintData),
   };
 }
 export const isEdited = (g) => {
   const e = editsOf(g);
-  return e.replace || e.recolour || e.colorize || e.opacity || e.hidden || e.layers.length > 0 || e.screenLayers.length > 0 || e.paint;
+  return e.replace || e.recolour || e.colorize || e.opacity || e.hidden || e.paint || e.layers.length > 0 || e.screenLayers.length > 0;
 };
 /** Everything kept: { replace, recolour, opacity, hidden, layers: [layer ids] } */
 export const defaultKeep = (g) => {
@@ -111,29 +112,25 @@ async function bakeTextures({ json, writer, textures, isVrm0, notes, options }) 
     const hsl = keep.recolour ? g.hsl : null;
     const recolour = hslActive(hsl);
     const layers = e.layers.filter((l) => keep.layers?.includes(l.id));
-    const paintOn = e.paint && keep.paint !== false && g.paintVisible !== false && !!g.paintCanvas && hasPaint(g.paintData);
-    const sourcePaintOn = e.paint && keep.paint !== false && g.paintVisible !== false && hasPaint(replaced ? g.replacePaintData : g.basePaintData);
     const alpha = (keep.opacity ? g.opacity : 1) * (replaced ? g.replaceOpacity : 1);
     const colourOnly = !g.map && !replaced;
     const tintOn = tintActive(g.tint) && keep.colorize !== false;
     const tint = tintOn ? { h: tintHs(g.tint)[0], s: tintHs(g.tint)[1], amount: g.tint.amount } : null;
 
+    const paintOn = e.paint && keep.paint !== false;
+
     // --- the image ---
     let textureIndex = g.map?.userData.gltfTexture;
-    const originalBase = replaced ? g.replace.texture.image : g.map?.image;
-    // Base/replacement edits are stored as editable documents, but a VRM has
-    // image textures only, so they are composed into the exported image here.
-    const sourcePaintCanvas = replaced ? g.replacePaintCanvas : g.basePaintCanvas;
-    const base = sourcePaintOn && sourcePaintCanvas ? sourcePaintCanvas : originalBase;
-    if ((base && (replaced || recolour || tint || sourcePaintOn)) || layers.length || paintOn) {
+    const base = replaced ? g.replace.texture.image : g.map?.image;
+    if ((base && (replaced || recolour || tint)) || layers.length || paintOn) {
       const canvas = layers.length || paintOn
         ? bakeLayered({
             base,
             hsl: colourOnly ? null : hsl,
             tint: colourOnly ? null : tint,
             max: maxSize,
-            layers: layers.map((l) => ({ image: l.layer.texture.image, mask: l.maskPaintTexture?.image ?? l.mask?.texture.image, invertMask: !!l.maskInverted, opacity: l.opacity })),
             paint: paintOn ? g.paintCanvas : null,
+            layers: layers.map((l) => ({ image: l.layer.texture.image, mask: l.mask?.texture.image, opacity: l.opacity })),
           })
         : bakeImage(base, hsl, maxSize, tint);
       const png = await canvasPng(canvas);
@@ -226,7 +223,7 @@ export function propDefaultName(p) {
   return strip(p.media?.name) || p.name || 'prop';
 }
 
-async function addProps({ json, writer, vrm, props, placed, notes, names = {} }) {
+async function addProps({ json, writer, vrm, props, textures, placed, notes, names = {} }) {
   // Pose everything at rest so a prop is stored relative to its bone's rest pose, which is what a .vrm holds.
   const saved = [];
   vrm.humanoid?.normalizedHumanBonesRoot?.traverse((n) => saved.push([n, n.position.clone(), n.quaternion.clone()]));
@@ -251,7 +248,7 @@ async function addProps({ json, writer, vrm, props, placed, notes, names = {} })
 
       const root = new THREE.Group();
       root.name = names[p.id] || p.name;
-      const node = p.model ? exportModel(p, owned, names[p.id] || p.name) : exportPlane(p, owned, names[p.id] || p.name);
+      const node = p.model ? exportModel(p, owned, names[p.id] || p.name, textures) : exportPlane(p, owned, names[p.id] || p.name, textures);
       root.add(node);
       scene.add(root);
       parents.push({ nodeIndex, local });
@@ -296,7 +293,11 @@ function exportMaterial({ name, map, color = 0xffffff, hsl, opacity, side, trans
 }
 
 function bakedTexture(image, hsl, owned, name) {
-  const t = new THREE.CanvasTexture(bakeImage(image, hsl));
+  return canvasTexture(bakeImage(image, hsl), owned, name);
+}
+
+function canvasTexture(canvas, owned, name) {
+  const t = new THREE.CanvasTexture(canvas);
   if (name) t.name = name;
   t.colorSpace = THREE.SRGBColorSpace;
   t.flipY = false; // the same convention the app uses, so the pixels land the same way up
@@ -304,13 +305,39 @@ function bakedTexture(image, hsl, owned, name) {
   return t;
 }
 
-function exportPlane(p, owned, name) {
+/** What a prop texture looks like with all its edits (replace, recolour, colorize, uv effect layers, paint) baked in. */
+function propEdits(g) {
+  if (!g) return null;
+  const e = editsOf(g);
+  return {
+    replaced: !!g.replace,
+    hsl: hslActive(g.hsl) ? g.hsl : null,
+    tint: tintActive(g.tint) ? { h: tintHs(g.tint)[0], s: tintHs(g.tint)[1], amount: g.tint.amount } : null,
+    layers: e.layers,
+    paint: e.paint ? g.paintCanvas : null,
+    alpha: g.opacity * (g.replace ? g.replaceOpacity : 1),
+    base: g.replace ? g.replace.texture.image : g.map?.image,
+  };
+}
+const propChanged = (e) => !!e && (e.replaced || e.hsl || e.tint || e.layers.length || e.paint);
+
+function propTextureOf(e, image, owned, name) {
+  const base = e?.base ?? image;
+  if (!base) return null;
+  const canvas = e && (e.layers.length || e.paint)
+    ? bakeLayered({ base, hsl: e.hsl, tint: e.tint, max: 4096, paint: e.paint, layers: e.layers.map((l) => ({ image: l.layer.texture.image, mask: l.mask?.texture.image, opacity: l.opacity })) })
+    : bakeImage(base, e?.hsl ?? null, 4096, e?.tint ?? null);
+  return canvasTexture(canvas, owned, name);
+}
+
+function exportPlane(p, owned, name, textures) {
+  const e = propEdits(textures?.groups.find((g) => g.prop === p));
   const mat = exportMaterial(
     {
       name,
-      map: bakedTexture(p.media.texture.image, p.hsl, owned, name),
+      map: propTextureOf(e, p.media.texture.image, owned, name),
       hsl: null,
-      opacity: p.opacity,
+      opacity: p.opacity * (e?.alpha ?? 1),
       side: p.double ? THREE.DoubleSide : THREE.FrontSide,
       transparent: true,
       alphaTest: 0.01,
@@ -324,25 +351,36 @@ function exportPlane(p, owned, name) {
   return mesh;
 }
 
-function exportModel(p, owned, name) {
+function exportModel(p, owned, name, textures) {
   const copy = cloneSkinned(p.media.root.children[0]); // the centred, unit-size model (the prop's own size/rotation go on the node)
   const swapped = new Map();
+  const groupOf = (src) => textures?.groups.find((g) => g.prop === p && g.materials[0] === src);
+  const hiddenMeshes = [];
   copy.traverse((o) => {
     if (!o.isMesh) return;
     const list = Array.isArray(o.material) ? o.material : [o.material];
+    if (list.length && list.every((src) => groupOf(src)?.hidden)) {
+      hiddenMeshes.push(o);
+      return;
+    }
     const out = list.map((src) => {
       if (!swapped.has(src)) {
         const base = src.userData.base ?? { opacity: 1, transparent: false, side: THREE.FrontSide };
         const srcMap = src.userData.srcMap;
+        const g = groupOf(src);
+        const e = propEdits(g);
+        const hasMap = !!(srcMap || e?.replaced);
+        const colour = new THREE.Color(src.color);
+        if (!hasMap && e?.tint) colorizeColor(colour, g.tint);
         swapped.set(
           src,
           exportMaterial(
             {
               name: src.name || name,
-              map: srcMap && hslActive(p.hsl) ? bakedTexture(srcMap.image, p.hsl, owned, srcMap.name || name) : srcMap,
-              color: srcMap ? 0xffffff : src.color,
-              hsl: srcMap ? null : p.hsl,
-              opacity: p.opacity * base.opacity,
+              map: hasMap ? (propChanged(e) ? propTextureOf(e, srcMap?.image, owned, srcMap?.name || name) : srcMap) : null,
+              color: hasMap ? 0xffffff : colour,
+              hsl: hasMap ? null : e?.hsl ?? null,
+              opacity: p.opacity * base.opacity * (e?.alpha ?? 1),
               side: p.double ? THREE.DoubleSide : base.side,
               transparent: base.transparent,
               alphaTest: src.alphaTest,
@@ -356,5 +394,6 @@ function exportModel(p, owned, name) {
     });
     o.material = Array.isArray(o.material) ? out : out[0];
   });
+  for (const o of hiddenMeshes) o.removeFromParent();
   return copy;
 }
