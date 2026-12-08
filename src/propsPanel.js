@@ -253,12 +253,11 @@ export function initPropsPanel({ list, count, addBtn, input, urlForm, urlInput, 
     addBtn.disabled = ps.length >= MAX_PROPS;
     list.replaceChildren(
       ...(ps.length ? ps.map(card) : [h('p', { class: 'tx-empty' }, manager.vrm ? 'No props yet. Add an image, GIF, video or 3D model (.glb) and attach it to a bone.' : 'Load a model to add props.')]),
-      libraryView(),
-      creditsView()
+      ...[libraryView(), creditsView()].filter(Boolean) // (a null would be written as the text "null")
     );
   }
   manager.onChange(render);
   addBtn.addEventListener('click', () => input.click());
   render();
-  return { render };
+  return { render, addFiles };
 }

@@ -13,6 +13,10 @@
     <button id="pbTpose" class="hdr-btn" type="button" title="Stop tracking and pose the avatar in a T-pose">T-Pose</button>
     <button id="pbReset" class="hdr-btn" type="button" title="Stop tracking and restore the avatar to its resting pose and view">Reset Position</button>
     <button id="resetCam" hidden></button>
+    <button id="pjSave" class="hdr-btn" type="button" title="Save the paint as a project file you can open later. Layers stay editable.">Save project</button>
+    <label class="hint" style="display:flex;align-items:center;gap:4px" title="Adds the .vrm to the file. Off keeps the file small: it is matched to your model when you open it."><input id="pjModel" type="checkbox" /><span>Include the model</span></label>
+    <button id="pjOpen" class="hdr-btn" type="button" title="Open a .cvrmpaint project">Open project</button>
+    <input id="pjFile" type="file" accept=".cvrmpaint" hidden />
     <button id="done" type="button" title="Close the painter (your painting stays on the model)" aria-label="Close">&#x2715;</button>
   </header>
 
@@ -39,7 +43,6 @@
     <span class="sep"></span>
     <button id="togLeft" class="on" title="Show or hide the textures panel">Textures</button>
     <button id="togUv" class="on" title="Show or hide the UV texture panel">UV panel</button>
-    <span class="hint" id="toolHint"></span>
   </div>
 
   <div class="mask-bar" id="maskBar"><strong>Drawing a mask</strong><span id="maskInfo"></span><span style="flex:1"></span><span><button id="maskHide" type="button">Paint black (hide)</button> <button id="maskShow" type="button">Paint white (show)</button></span><button id="maskFill" type="button">Fill white</button><button id="maskClear" type="button">Fill black</button><button id="maskCancel" type="button">Cancel</button><button id="maskDone" type="button">Done</button></div>
@@ -50,7 +53,7 @@
 
   <main class="centre">
     <section class="pane">
-      <div class="panel-head">Live 3D model<span class="spacer"></span><span class="hint" style="text-transform:none">Brush paints on the surface. Vector tools edit the same UVs.</span></div>
+      <div class="panel-head">Live 3D model</div>
       <div class="canvas-wrap">
         <div id="viewSlot"></div>
         <div id="hud"></div>
@@ -97,8 +100,13 @@
     <div class="row"><label>Flow</label><input id="flow" type="range" min="1" max="100" value="100" /><output id="flowOut">100%</output></div>
     <div class="row"><label>Opacity</label><input id="opacity" type="range" min="1" max="100" value="100" /><output id="opacityOut">100%</output></div>
     <div class="row"><label>Stabilizer</label><input id="stab" type="range" min="0" max="95" value="0" /><output id="stabOut">0%</output></div>
+    <div class="row"><label>Rotation</label><select id="rotMode" title="What turns the brush tip as you paint"><option value="fixed">Fixed</option><option value="direction">Follow stroke direction</option><option value="stylus">Stylus rotation</option></select></div>
+    <div class="row" id="angleRow"><label>Angle</label><input id="angle" type="range" min="0" max="359" value="0" /><output id="angleOut">0°</output></div>
     <div class="row"><label>Colour</label><input id="color" type="color" value="#2b2118" /></div>
     <div class="row"><label>Krita bundle</label><input id="bundle" type="file" accept=".bundle,.zip,.kpp" /></div>
+
+    <div class="row"><label style="display:flex;gap:6px;align-items:center"><input id="clipIslands" type="checkbox" checked /> Keep paint inside the UV island</label></div>
+    <p class="hint">Stops a brush from bleeding past the edge of the island it is on. Strokes still carry across seams.</p>
 
     <h2>Symmetry axes</h2>
     <p class="hint">Strokes are mirrored across these lines (they show on the UV panel; drag a line there to move it). Same buttons in the toolbar.</p>
@@ -117,6 +125,7 @@
   </aside>
 
   <footer>
+    <span class="hint" id="toolHint"></span>
     <span id="status">Ready.</span>
     <span class="spacer"></span>
   </footer>

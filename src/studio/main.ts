@@ -1,3 +1,5 @@
+import type { LayerGroup } from './paint/target';
+import { BLEND_MODES } from './paint/blend';
 import * as THREE from 'three';
 import { Studio, type HostConfig, type Symmetry, type SurfaceHit } from './studio';
 import { Artboard, TOOL_HINTS, type Tool } from './artboard';
@@ -71,7 +73,10 @@ board.onChange = () => {
 
 // ---- input routing ------------------------------------------------------------
 
-const pressure = (e: PointerEvent) => (e.pointerType === 'pen' ? e.pressure || 0.5 : 1);
+const pressure = (e: PointerEvent) => {
+  studio.twist = e.pointerType === 'pen' ? e.twist || 0 : 0;
+  return e.pointerType === 'pen' ? e.pressure || 0.5 : 1;
+};
 
 /** Pointer input over the 3D model: paint on the surface, or edit vectors at the surface's UV. */
 // while painting, the UV panel shows a live copy of the texture (small, read back every third frame)
@@ -331,6 +336,20 @@ function layerRow(t: PaintTarget, layer: Layer, index: number, count: number) {
     down.onclick = () => board.moveLayer(id, 'down');
     btns.append(up, down);
   }
+  if (!isVector) {
+    const up = Object.assign(document.createElement('button'), { textContent: '↑', title: 'Move up' });
+    up.onclick = () => { t.moveLayer(layer.id, 'up'); refresh(); };
+    const down = Object.assign(document.createElement('button'), { textContent: '↓', title: 'Move down' });
+    down.onclick = () => { t.moveLayer(layer.id, 'down'); refresh(); };
+    btns.append(up, down);
+  }
+  const toggle = (text: string, title: string, on: boolean, set: (v: boolean) => void) => {
+    const b = Object.assign(document.createElement('button'), { textContent: text, title, className: 'tg' + (on ? ' on' : '') });
+    b.onclick = () => { set(!on); t.dirty = true; refresh(); };
+    return b;
+  };
+  btns.append(toggle('⤵', 'Clip to the layer below: only shows where that layer has paint', !!layer.clip, (v) => (layer.clip = v)));
+  if (!isVector) btns.append(toggle('α', 'Alpha lock: paint only recolours pixels that are already painted', !!layer.lockAlpha, (v) => (layer.lockAlpha = v)));
   const del = Object.assign(document.createElement('button'), { textContent: '×', title: 'Delete layer' });
   del.onclick = () => {
     if (isVector && layer.docLayerId !== undefined) board.removeLayer(layer.docLayerId);
@@ -345,6 +364,82 @@ function layerRow(t: PaintTarget, layer: Layer, index: number, count: number) {
   left.style.gap = '2px';
   left.append(vis);
   row.append(left, name, btns);
+  if (layer.groupId !== undefined) row.classList.add('in-group');
+  const mix = document.createElement('div');
+  mix.className = 'layer-mix';
+  {
+    const grp = document.createElement('select');
+    grp.title = 'Group (folder)';
+    grp.add(new Option('No group', ''));
+    for (const g of t.groups) grp.add(new Option(g.name, String(g.id)));
+    grp.add(new Option('New group…', 'new'));
+    grp.value = layer.groupId === undefined ? '' : String(layer.groupId);
+    grp.onchange = () => {
+      if (grp.value === 'new') t.addGroup(layer.id);
+      else t.setLayerGroup(layer.id, grp.value === '' ? null : Number(grp.value));
+      refresh();
+    };
+    mix.append(grp);
+  }
+  if (!isVector) {
+    // blend mode and opacity of a paint layer
+    const mode = document.createElement('select');
+    mode.title = 'Blend mode';
+    for (const [id, label] of BLEND_MODES) mode.add(new Option(label, id));
+    mode.value = layer.blend ?? 'normal';
+    mode.onchange = () => { layer.blend = mode.value; t.dirty = true; refresh(); };
+    const op = Object.assign(document.createElement('input'), { type: 'range', min: '0', max: '100', step: '1', value: String(Math.round(layer.opacity * 100)), title: 'Layer opacity' });
+    const out = document.createElement('output');
+    out.textContent = `${Math.round(layer.opacity * 100)}%`;
+    op.oninput = () => { layer.opacity = Number(op.value) / 100; out.textContent = `${op.value}%`; t.dirty = true; };
+    op.onchange = () => refresh();
+    mix.append(mode, op, out);
+  }
+  row.append(mix);
+  return row;
+}
+
+function groupRow(t: PaintTarget, g: LayerGroup, members: number) {
+  const row = document.createElement('div');
+  row.className = 'layer group';
+  const vis = Object.assign(document.createElement('input'), { type: 'checkbox', checked: g.visible, title: 'Visible' });
+  vis.onchange = () => { g.visible = vis.checked; t.dirty = true; refresh(); };
+  const name = document.createElement('span');
+  name.className = 'name';
+  name.append(`${g.collapsed ? '▸' : '▾'} 📁 ${g.name}`);
+  name.append(Object.assign(document.createElement('span'), { className: 'kind', textContent: `${members} layer${members === 1 ? '' : 's'}` }));
+  name.onclick = () => { g.collapsed = !g.collapsed; refresh(); };
+  name.ondblclick = () => {
+    const n = window.prompt('Group name', g.name);
+    if (n?.trim()) { g.name = n.trim(); refresh(); }
+  };
+  name.title = 'Click to fold, double-click to rename';
+  const btns = document.createElement('div');
+  btns.className = 'btns';
+  const up = Object.assign(document.createElement('button'), { textContent: '↑', title: 'Move group up' });
+  up.onclick = () => { t.moveGroup(g.id, 'up'); refresh(); };
+  const down = Object.assign(document.createElement('button'), { textContent: '↓', title: 'Move group down' });
+  down.onclick = () => { t.moveGroup(g.id, 'down'); refresh(); };
+  const del = Object.assign(document.createElement('button'), { textContent: '×', title: 'Ungroup: the layers stay' });
+  del.onclick = () => { t.removeGroup(g.id); refresh(); };
+  btns.append(up, down, del);
+  const left = document.createElement('div');
+  left.append(vis);
+  row.append(left, name, btns);
+  const mix = document.createElement('div');
+  mix.className = 'layer-mix';
+  const mode = document.createElement('select');
+  mode.title = 'Blend mode of the group';
+  for (const [id, label] of BLEND_MODES) mode.add(new Option(label, id));
+  mode.value = g.blend ?? 'normal';
+  mode.onchange = () => { g.blend = mode.value; t.dirty = true; refresh(); };
+  const op = Object.assign(document.createElement('input'), { type: 'range', min: '0', max: '100', step: '1', value: String(Math.round(g.opacity * 100)), title: 'Group opacity' });
+  const out = document.createElement('output');
+  out.textContent = `${Math.round(g.opacity * 100)}%`;
+  op.oninput = () => { g.opacity = Number(op.value) / 100; out.textContent = `${op.value}%`; t.dirty = true; };
+  op.onchange = () => refresh();
+  mix.append(mode, op, out);
+  row.append(mix);
   return row;
 }
 
@@ -362,7 +457,17 @@ function renderLayers() {
   const t = studio.ensureTarget(board.materialId);
   if (t) {
     const list = [...t.layers].reverse();
-    list.forEach((l, i) => box.append(layerRow(t, l, i, list.length)));
+    const shown = new Set<number>();
+    list.forEach((l, i) => {
+      const g = l.groupId === undefined ? undefined : t.groups.find((x) => x.id === l.groupId);
+      if (g && !shown.has(g.id)) {
+        shown.add(g.id);
+        box.append(groupRow(t, g, list.filter((m) => m.groupId === g.id).length));
+      }
+      if (g?.collapsed) return;
+      box.append(layerRow(t, l, i, list.length));
+    });
+    for (const g of t.groups) if (!shown.has(g.id)) box.append(groupRow(t, g, 0)); // an empty folder
   }
   const source = document.createElement('div');
   source.className = 'layer locked-row';
@@ -544,7 +649,10 @@ function syncSettings() {
   const flow = Number($<HTMLInputElement>('flow').value) / 100;
   const opacity = Number($<HTMLInputElement>('opacity').value) / 100;
   const stab = Number($<HTMLInputElement>('stab').value) / 100;
-  studio.settings = { size, flow, opacity, stabilizer: stab, color: $<HTMLInputElement>('color').value };
+  const rotate = $<HTMLSelectElement>('rotMode').value as 'fixed' | 'direction' | 'stylus';
+  const angle = Number($<HTMLInputElement>('angle').value);
+  studio.settings = { size, flow, opacity, stabilizer: stab, color: $<HTMLInputElement>('color').value, rotate, angle };
+  $('angleOut').textContent = `${angle}°`;
   $('sizeOut').textContent = String(size);
   $('flowOut').textContent = `${Math.round(flow * 100)}%`;
   $('opacityOut').textContent = `${Math.round(opacity * 100)}%`;
@@ -879,7 +987,7 @@ $<HTMLSelectElement>('strokeBrush').onchange = (e) => {
   else applyStyle(true);
 };
 
-for (const id of ['size', 'flow', 'opacity', 'stab', 'color']) {
+for (const id of ['size', 'flow', 'opacity', 'stab', 'color', 'rotMode', 'angle']) {
   $(id).addEventListener('input', () => {
     syncSettings();
     applySelectedBrush(false);
@@ -887,6 +995,7 @@ for (const id of ['size', 'flow', 'opacity', 'stab', 'color']) {
   $(id).addEventListener('change', () => applySelectedBrush(true));
 }
 syncSettings();
+$('clipIslands').addEventListener('change', () => studio.setClipIslands($<HTMLInputElement>('clipIslands').checked));
 
 for (const id of ['fillOn', 'strokeOn']) $(id).addEventListener('change', () => applyStyle(true));
 for (const id of ['fillColor', 'fillOp', 'strokeColor', 'strokeOp', 'strokeW']) {
@@ -1137,6 +1246,30 @@ const api = {
     studio.active = true;
     if (groupId) selectMaterial(groupId);
     refresh();
+  },
+  /** Everything a .cvrmpaint project holds (see src/project.js). */
+  async exportProject() {
+    if (maskCtx) endMask(true);
+    studio.flush();
+    return { state: { inputs: inputState(), hidden: studio.exportHidden() }, vectors: studio.exportVectors(), paint: await studio.exportPaint() };
+  },
+  /** Put a project's layers, vector paths and settings on the open model (matched by texture name). Returns how many textures got paint. */
+  async importProject(p: { state?: { inputs: Record<string, string | boolean>; hidden: string[] }; vectors?: Record<string, VectorDoc>; paint: Parameters<Studio['restorePaint']>[0] }) {
+    restoring = true;
+    try {
+      if (p.state) {
+        applyInputState(p.state.inputs);
+        studio.restoreHidden(p.state.hidden);
+      }
+      await studio.restorePaint(p.paint);
+      if (p.vectors) studio.restoreVectors(p.vectors);
+    } finally {
+      restoring = false;
+    }
+    refresh();
+    for (const id of [...studio.targets.keys()]) if (!id.startsWith('mask:')) HOST?.settled(id);
+    await saveSession();
+    return Object.keys(p.paint).filter((k) => [...studio.targets.keys()].some((id) => studio.nameOf(id) === k)).length;
   },
   /** Hide the workspace: finish a mask, save, and let the app keep a copy of every painted texture. */
   async close() {

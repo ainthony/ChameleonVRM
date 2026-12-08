@@ -97,7 +97,7 @@ export function bakeImage(img, hsl, max = 4096, tint = null) {
 /**
  * Flatten a texture: the base image (or plain white when there is none), recoloured, with `layers` composited over it
  * bottom to top exactly like the shader does (mix by mask luminance x layer alpha x layer opacity), in linear colour.
- * layers: [{ image, mask?, opacity }]. Layer and mask images are stretched over the base, like UV-mode layers are.
+ * layers: [{ image, mask?, opacity, blend? (index, see studio/paint/blend.ts) }]. Layer and mask images are stretched over the base, like UV-mode layers are.
  */
 export function bakeLayered({ base, hsl, tint = null, layers = [], paint = null, max = 4096 }) {
   const [w0, h0] = sizeOf(base ?? layers[0]?.image ?? paint);
@@ -136,9 +136,20 @@ export function bakeLayered({ base, hsl, tint = null, layers = [], paint = null,
       let m = 1;
       if (l.maskPix) m = Math.min(1, Math.max(0, LUMA[0] * toLinear[l.maskPix[i]] + LUMA[1] * toLinear[l.maskPix[i + 1]] + LUMA[2] * toLinear[l.maskPix[i + 2]]));
       const t = m * a;
-      r += (toLinear[l.pix[i]] - r) * t;
-      g += (toLinear[l.pix[i + 1]] - g) * t;
-      b += (toLinear[l.pix[i + 2]] - b) * t;
+      let lr = toLinear[l.pix[i]];
+      let lg = toLinear[l.pix[i + 1]];
+      let lb = toLinear[l.pix[i + 2]];
+      if (l.blend > 0) {
+        // blend in gamma space like the shader, then back to linear
+        const gm = (v) => Math.pow(Math.min(1, Math.max(0, v)), 1 / 2.2);
+        const ln = (v) => Math.pow(Math.min(1, Math.max(0, v)), 2.2);
+        lr = ln(blendChannel(l.blend, gm(r), gm(lr)));
+        lg = ln(blendChannel(l.blend, gm(g), gm(lg)));
+        lb = ln(blendChannel(l.blend, gm(b), gm(lb)));
+      }
+      r += (lr - r) * t;
+      g += (lg - g) * t;
+      b += (lb - b) * t;
     }
     if (paintAlpha > 0) {
       r = toLinear[paintPix[i]] * paintAlpha + r * (1 - paintAlpha);

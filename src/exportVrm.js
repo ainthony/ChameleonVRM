@@ -1,3 +1,4 @@
+import { blendIndex } from './studio/paint/blend.ts';
 import * as THREE from 'three';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
@@ -130,7 +131,7 @@ async function bakeTextures({ json, writer, textures, isVrm0, notes, options }) 
             tint: colourOnly ? null : tint,
             max: maxSize,
             paint: paintOn ? g.paintCanvas : null,
-            layers: layers.map((l) => ({ image: l.layer.texture.image, mask: l.mask?.texture.image, opacity: l.opacity })),
+            layers: layers.map((l) => ({ image: l.layer.texture.image, mask: l.mask?.texture.image, opacity: l.opacity, blend: blendIndex(l.blend) })),
           })
         : bakeImage(base, hsl, maxSize, tint);
       const png = await canvasPng(canvas);
@@ -325,7 +326,7 @@ function propTextureOf(e, image, owned, name) {
   const base = e?.base ?? image;
   if (!base) return null;
   const canvas = e && (e.layers.length || e.paint)
-    ? bakeLayered({ base, hsl: e.hsl, tint: e.tint, max: 4096, paint: e.paint, layers: e.layers.map((l) => ({ image: l.layer.texture.image, mask: l.mask?.texture.image, opacity: l.opacity })) })
+    ? bakeLayered({ base, hsl: e.hsl, tint: e.tint, max: 4096, paint: e.paint, layers: e.layers.map((l) => ({ image: l.layer.texture.image, mask: l.mask?.texture.image, opacity: l.opacity, blend: blendIndex(l.blend) })) })
     : bakeImage(base, e?.hsl ?? null, 4096, e?.tint ?? null);
   return canvasTexture(canvas, owned, name);
 }

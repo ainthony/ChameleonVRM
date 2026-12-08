@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { BLEND_GLSL } from './blend';
 
 /**
  * GPU passes used by the painter. Everything is drawn into render targets in
@@ -31,10 +32,13 @@ void main() {
 const FRAG_PASS = /* glsl */ `
 precision highp float;
 uniform sampler2D uSrc;
+uniform float uStraight; // 1: the source has straight alpha (an image): premultiply it for the layer
 in vec2 vUv;
 out vec4 fragColor;
 void main() {
-  fragColor = texture(uSrc, vUv);
+  vec4 c = texture(uSrc, vUv);
+  if (uStraight > 0.5) c.rgb *= c.a;
+  fragColor = c;
 }`;
 
 /** Premultiplied layer over the destination. */
@@ -46,6 +50,31 @@ in vec2 vUv;
 out vec4 fragColor;
 void main() {
   fragColor = texture(uSrc, vUv) * uOpacity;
+}`;
+
+/**
+ * A layer blended with what is below it ("the backdrop", premultiplied linear). Writes the layer with its colour
+ * replaced by the blend result and its alpha scaled by the opacity, ready to be laid over the backdrop normally:
+ * where the backdrop is empty the layer stays as it is, where it is solid it becomes the blend.
+ */
+const FRAG_BLEND = /* glsl */ `
+precision highp float;
+uniform sampler2D uSrc;
+uniform sampler2D uBack;
+uniform float uOpacity;
+uniform int uMode;
+in vec2 vUv;
+out vec4 fragColor;
+${BLEND_GLSL}
+void main() {
+  vec4 s = texture(uSrc, vUv);
+  float a = s.a * uOpacity;
+  if (a <= 0.0) { fragColor = vec4(0.0); return; }
+  vec3 cs = s.rgb / s.a;
+  vec4 b = texture(uBack, vUv);
+  vec3 cb = b.a > 0.0 ? b.rgb / b.a : vec3(0.0);
+  vec3 mixed = mix(cs, blendColor(uMode, cb, cs), b.a);
+  fragColor = vec4(mixed * a, a);
 }`;
 
 /** The stroke's alpha (red channel) painted with a colour, or erased from the destination. */
@@ -61,6 +90,15 @@ void main() {
   float a = texture(uStroke, vUv).r * uOpacity;
   fragColor = uErase > 0.5 ? vec4(0.0, 0.0, 0.0, a) : vec4(uColor * a, a);
 }`;
+
+/** A layer restricted to the shape of another: its pixels times the other's alpha. */
+const FRAG_CLIP = /* glsl */ `
+precision highp float;
+uniform sampler2D uSrc;
+uniform sampler2D uShape;
+in vec2 vUv;
+out vec4 fragColor;
+void main() { fragColor = texture(uSrc, vUv) * texture(uShape, vUv).a; }`;
 
 const VERT_STAMP = /* glsl */ `
 precision highp float;
@@ -83,12 +121,20 @@ void main() {
 const FRAG_STAMP = /* glsl */ `
 precision highp float;
 uniform sampler2D uTip;
+uniform sampler2D uMask;   // UV island ids (nearest); only used when uMaskOn > 0.5
+uniform vec2 uSize;
+uniform float uMaskOn;
+uniform float uIsland;
 in vec2 vLocal;
 in float vAlpha;
 out vec4 fragColor;
 void main() {
   float a = texture(uTip, vLocal).r * vAlpha;
   if (a <= 0.0) discard;
+  if (uMaskOn > 0.5) {
+    float id = texture(uMask, gl_FragCoord.xy / uSize).r * 255.0;
+    if (id < 0.5 || abs(id - uIsland) > 0.5) discard; // outside every island, or on another one
+  }
   fragColor = vec4(a);
 }`;
 
@@ -133,6 +179,8 @@ export class GpuPainter {
   readonly floatType: THREE.TextureDataType;
   private readonly passPass: Pass;
   private readonly overPass: Pass;
+  private readonly blendPass: Pass;
+  private readonly clipPass: Pass;
   private readonly strokePass: Pass;
   private readonly baseOpaquePass: Pass;
   private readonly stampMaterial: THREE.RawShaderMaterial;
@@ -157,11 +205,19 @@ export class GpuPainter {
 
     this.passPass = makeFullscreenPass(FRAG_PASS, (m) => {
       m.blending = THREE.NoBlending;
-      m.uniforms = { uSrc: { value: null } };
+      m.uniforms = { uSrc: { value: null }, uStraight: { value: 0 } };
     });
     this.overPass = makeFullscreenPass(FRAG_OVER, (m) => {
       blendOver(m);
       m.uniforms = { uSrc: { value: null }, uOpacity: { value: 1 } };
+    });
+    this.blendPass = makeFullscreenPass(FRAG_BLEND, (m) => {
+      m.blending = THREE.NoBlending;
+      m.uniforms = { uSrc: { value: null }, uBack: { value: null }, uOpacity: { value: 1 }, uMode: { value: 0 } };
+    });
+    this.clipPass = makeFullscreenPass(FRAG_CLIP, (m) => {
+      m.blending = THREE.NoBlending;
+      m.uniforms = { uSrc: { value: null }, uShape: { value: null } };
     });
     this.strokePass = makeFullscreenPass(FRAG_STROKE, (m) => {
       blendOver(m);
@@ -202,7 +258,7 @@ export class GpuPainter {
       glslVersion: THREE.GLSL3,
       vertexShader: VERT_STAMP,
       fragmentShader: FRAG_STAMP,
-      uniforms: { uTip: { value: null }, uSize: { value: new THREE.Vector2(1, 1) } },
+      uniforms: { uTip: { value: null }, uSize: { value: new THREE.Vector2(1, 1) }, uMask: { value: null }, uMaskOn: { value: 0 }, uIsland: { value: 0 } },
       depthTest: false,
       depthWrite: false,
     });
@@ -320,7 +376,34 @@ export class GpuPainter {
 
   copy(src: THREE.Texture, dst: THREE.WebGLRenderTarget) {
     this.passPass.material.uniforms.uSrc.value = src;
+    this.passPass.material.uniforms.uStraight.value = 0;
     this.run(dst, this.passPass);
+  }
+
+  /** Copy an image (straight alpha, sRGB) into a layer, which holds premultiplied linear colour. */
+  copyImage(src: THREE.Texture, dst: THREE.WebGLRenderTarget) {
+    this.passPass.material.uniforms.uSrc.value = src;
+    this.passPass.material.uniforms.uStraight.value = 1;
+    this.run(dst, this.passPass);
+    this.passPass.material.uniforms.uStraight.value = 0;
+  }
+
+  /** `dst` = `src` blended with `back` (both premultiplied linear) in blend mode `mode` (see blend.ts). */
+  blend(dst: THREE.WebGLRenderTarget, src: THREE.Texture, back: THREE.Texture, opacity: number, mode: number) {
+    const u = this.blendPass.material.uniforms;
+    u.uSrc.value = src;
+    u.uBack.value = back;
+    u.uOpacity.value = opacity;
+    u.uMode.value = mode;
+    this.run(dst, this.blendPass);
+  }
+
+  /** `dst` = `src` limited to where `shape` has alpha. */
+  clipTo(dst: THREE.WebGLRenderTarget, src: THREE.Texture, shape: THREE.Texture) {
+    const u = this.clipPass.material.uniforms;
+    u.uSrc.value = src;
+    u.uShape.value = shape;
+    this.run(dst, this.clipPass);
   }
 
   over(dst: THREE.WebGLRenderTarget, src: THREE.Texture, opacity: number) {
@@ -330,14 +413,22 @@ export class GpuPainter {
     this.run(dst, this.overPass);
   }
 
-  strokeOver(dst: THREE.WebGLRenderTarget, stroke: THREE.Texture, color: THREE.Vector3, opacity: number, erase: boolean) {
+  /**
+   * `lock` (alpha lock): the stroke only recolours pixels that already have paint and leaves every pixel's alpha
+   * alone, so erasing does nothing and the layer's silhouette stays as it is.
+   */
+  strokeOver(dst: THREE.WebGLRenderTarget, stroke: THREE.Texture, color: THREE.Vector3, opacity: number, erase: boolean, lock = false) {
+    if (lock && erase) return;
+    const m = this.strokePass.material;
+    m.blendSrc = lock ? THREE.DstAlphaFactor : erase ? THREE.ZeroFactor : THREE.OneFactor;
+    m.blendSrcAlpha = lock ? THREE.ZeroFactor : erase ? THREE.ZeroFactor : THREE.OneFactor;
+    m.blendDstAlpha = lock ? THREE.OneFactor : THREE.OneMinusSrcAlphaFactor;
     const u = this.strokePass.material.uniforms;
     u.uStroke.value = stroke;
     u.uColor.value = color;
     u.uOpacity.value = opacity;
     u.uErase.value = erase ? 1 : 0;
-    // erase: dst * (1 - a); paint: src + dst * (1 - a) (premultiplied over)
-    this.strokePass.material.blendSrc = erase ? THREE.ZeroFactor : THREE.OneFactor;
+    // erase: dst * (1 - a); paint: src + dst * (1 - a) (premultiplied over); lock: src * dst.a + dst * (1 - a), alpha kept
     this.run(dst, this.strokePass);
   }
 
@@ -375,7 +466,7 @@ export class GpuPainter {
    * Stamp tips into a mask. Raster strokes take the maximum of the stamps (a stroke never gets darker
    * where it overlaps itself). Vector strokes accumulate them ("over"), so the tip's texture survives.
    */
-  stamp(dst: THREE.WebGLRenderTarget, tip: THREE.Texture, data: Float32Array, count: number, over = false) {
+  stamp(dst: THREE.WebGLRenderTarget, tip: THREE.Texture, data: Float32Array, count: number, over = false, clip: { mask: THREE.Texture; island: number } | null = null) {
     if (count <= 0) return;
     if (count > this.stampCapacity) {
       this.stampCapacity = Math.max(1024, count * 2);
@@ -394,6 +485,9 @@ export class GpuPainter {
     const material = over ? this.stampOverMaterial : this.stampMaterial;
     material.uniforms.uTip.value = tip;
     material.uniforms.uSize.value.set(dst.width, dst.height);
+    material.uniforms.uMask.value = clip ? clip.mask : null;
+    material.uniforms.uMaskOn.value = clip ? 1 : 0;
+    material.uniforms.uIsland.value = clip ? clip.island : 0;
     this.run(dst, { scene: this.stampScene, mesh: this.stampScene.children[0] as THREE.Mesh, material });
     this.stats.stampsDrawn += count;
     this.stats.drawCalls++;

@@ -1,3 +1,4 @@
+import { BLEND_GLSL } from './studio/paint/blend.ts';
 import * as THREE from 'three';
 
 /**
@@ -103,6 +104,7 @@ function makeFlat(original) {
     fx[`uMode${i}`] = { value: 0 }; // 0 = UV, 1 = screen
     fx[`uHasMask${i}`] = { value: 0 };
     fx[`uAlpha${i}`] = { value: 1 };
+    fx[`uBlend${i}`] = { value: 0 }; // blend mode index (see studio/paint/blend.ts), 0 = normal
   }
   m.userData.fx = fx;
 
@@ -116,9 +118,9 @@ function makeFlat(original) {
       Object.assign(shader.uniforms, fx);
       const range = [...Array(MAX_LAYERS).keys()];
       const decls = range
-        .map((i) => `uniform sampler2D uLayer${i}; uniform sampler2D uMask${i}; uniform float uOn${i}; uniform float uMode${i}; uniform float uHasMask${i}; uniform float uAlpha${i};`)
+        .map((i) => `uniform sampler2D uLayer${i}; uniform sampler2D uMask${i}; uniform float uOn${i}; uniform float uMode${i}; uniform float uHasMask${i}; uniform float uAlpha${i}; uniform float uBlend${i};`)
         .join('\n');
-      common += `\nuniform vec2 uRes;\nuniform float uBaseAlpha;\nuniform vec3 uHsl;\nuniform vec3 uTint;
+      common += `\n${BLEND_GLSL}\nuniform vec2 uRes;\nuniform float uBaseAlpha;\nuniform vec3 uHsl;\nuniform vec3 uTint;
 uniform sampler2D uPaint;
 uniform float uPaintOn;
 uniform float uPaintPremul;
@@ -150,7 +152,8 @@ vec3 recolor( vec3 c ) {
            float k${i} = uHasMask${i} > 0.5
              ? clamp( dot( texture2D( uMask${i}, vMapUv ).rgb, vec3( 0.2126, 0.7152, 0.0722 ) ), 0.0, 1.0 )
              : 1.0;
-           col = mix( col, layer${i}.rgb, k${i} * layer${i}.a * uAlpha${i} );
+           vec3 res${i} = uBlend${i} > 0.5 ? blendColor( int( uBlend${i} + 0.5 ), col, layer${i}.rgb ) : layer${i}.rgb;
+           col = mix( col, res${i}, k${i} * layer${i}.a * uAlpha${i} );
          }`
         )
         .join('\n');
@@ -170,7 +173,7 @@ vec3 recolor( vec3 c ) {
     }
     shader.fragmentShader = frag.replace('#include <common>', `#include <common>\n${common}`);
   };
-  m.customProgramCacheKey = () => (m.map ? 'flat-fx-v9-paint' : 'flat-plain-v2');
+  m.customProgramCacheKey = () => (m.map ? 'flat-fx-v10-blend' : 'flat-plain-v2');
   return m;
 }
 

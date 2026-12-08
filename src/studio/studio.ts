@@ -10,8 +10,8 @@ import type { BrushPreset } from './krita/kpp';
 import type { Tip } from './krita/tips';
 import { GpuPainter } from './paint/gl';
 import { brushFromPreset, proceduralTip, type Brush } from './paint/brush';
-import { PaintTarget, type Layer, type LayerMeta } from './paint/target';
-import { uvSeams, uvWire } from './paint/seams';
+import { PaintTarget, type Layer, type LayerGroup, type LayerMeta } from './paint/target';
+import { uvIslandMap, uvSeamPairs, uvSeams, uvWire } from './paint/seams';
 import { UvSurface, type SurfacePart } from './surface';
 import type { Vec2 } from './vector/geom';
 import type { Anchor } from './vector/geom';
@@ -93,6 +93,8 @@ export interface BrushSettings {
   flow: number; // 0..1
   opacity: number; // 0..1
   stabilizer: number; // 0..0.95
+  rotate?: 'fixed' | 'direction' | 'stylus'; // what turns the brush tip
+  angle?: number; // degrees, added to the tip's angle
 }
 
 /** A point on a painted surface: its UV and the material it belongs to. */
@@ -247,6 +249,11 @@ function setLines(obj: LineSegments2, surf: UvSurface, polylines: { pts: { u: nu
   if (casing) setSegments(casing, out, col.map(() => 1));
 }
 
+const ISLAND_SIZE = 1024;
+
+/** What a saved texture's paint holds: its layers (metadata + one PNG each), and the folders. */
+export type PaintEntry = { layers: LayerMeta[]; images: (Blob | null)[]; groups?: LayerGroup[] };
+
 export class Studio {
   readonly renderer: THREE.WebGLRenderer;
   readonly scene: THREE.Scene;
@@ -270,6 +277,11 @@ export class Studio {
   readonly vectors = new Map<string, History<VectorDoc>>();
   /** UV seam segments per material id, and the full UV wireframe per material id. */
   readonly seams = new Map<string, Float32Array>();
+  /** Matching seam edges per material (see uvSeamPairs), with a coarse grid to find the ones near a point. */
+  /** Which UV island covers each texel, per material (see uvIslandMap), so strokes can stay inside their island. */
+  private islandMaps = new Map<string, { data: Uint8Array; base: number }>();
+  private clipIslands = true;
+  private seamPairs = new Map<string, { rec: Float32Array; grid: Map<number, number[]> }>();
   readonly wires = new Map<string, Float32Array>();
   /** Material id -> key, for the current load. */
   readonly keyOf = new Map<string, string>();
@@ -700,6 +712,9 @@ export class Studio {
   private computeSeams(root: THREE.Object3D) {
     this.seams.clear();
     this.wires.clear();
+    this.seamPairs.clear();
+    this.islandMaps.clear();
+    const pairParts = new Map<string, number[]>();
     const seamParts = new Map<string, number[]>();
     const wireParts = new Map<string, number[]>();
     const flat = (attr: THREE.BufferAttribute | THREE.InterleavedBufferAttribute, size: number) => {
@@ -718,16 +733,84 @@ export class Studio {
       const uv = flat(geo.attributes.uv, 2);
       const seg = uvSeams(flat(geo.attributes.position, 3), uv, geo.index ? geo.index.array : null);
       const wire = uvWire(uv, geo.index ? geo.index.array : null);
+      const pairs = uvSeamPairs(flat(geo.attributes.position, 3), uv, geo.index ? geo.index.array : null);
       const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
       for (const m of mats) {
         if (!m) continue;
         const id = this.idOf(m);
         seamParts.set(id, [...(seamParts.get(id) ?? []), ...seg]);
         wireParts.set(id, [...(wireParts.get(id) ?? []), ...wire]);
+        const pp = pairParts.get(id) ?? [];
+        for (let i = 0; i < pairs.length; i++) pp.push(pairs[i]);
+        pairParts.set(id, pp);
+        const im = this.islandMaps.get(id) ?? { data: new Uint8Array(ISLAND_SIZE * ISLAND_SIZE), base: 0 };
+        im.base = uvIslandMap(uv, geo.index ? geo.index.array : null, ISLAND_SIZE, im.data, im.base);
+        this.islandMaps.set(id, im);
       }
     });
+    for (const [id, t] of this.targets) {
+      const im = this.islandMaps.get(id);
+      t.setIslandMap(im ? im.data : null, ISLAND_SIZE);
+    }
     for (const [id, list] of seamParts) this.seams.set(id, new Float32Array(list));
     for (const [id, list] of wireParts) this.wires.set(id, new Float32Array(list));
+    const G = 64;
+    for (const [id, list] of pairParts) {
+      const rec = new Float32Array(list);
+      const grid = new Map<number, number[]>();
+      for (let r = 0; r < rec.length / 12; r++) {
+        const o = r * 12;
+        const x0 = Math.max(0, Math.floor(Math.min(rec[o], rec[o + 2]) * G));
+        const x1 = Math.min(G - 1, Math.floor(Math.max(rec[o], rec[o + 2]) * G));
+        const y0 = Math.max(0, Math.floor(Math.min(rec[o + 1], rec[o + 3]) * G));
+        const y1 = Math.min(G - 1, Math.floor(Math.max(rec[o + 1], rec[o + 3]) * G));
+        for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) (grid.get(y * G + x) ?? grid.set(y * G + x, []).get(y * G + x)!).push(r);
+      }
+      this.seamPairs.set(id, { rec, grid });
+    }
+  }
+
+  /**
+   * Where a brush stamp at (u, v) lands on the other side of any UV seam within `radius` (UV units): the same
+   * spot of the model, seen from the neighbouring island. Painting these too makes a stroke carry across a seam
+   * instead of stopping at the edge of the island. `key` identifies the seam edge, so each keeps its own stroke.
+   */
+  seamCopies(materialId: string, u: number, v: number, radius: number): { key: number; u: number; v: number }[] {
+    const sp = this.seamPairs.get(materialId);
+    if (!sp) return [];
+    const G = 64;
+    const out: { key: number; u: number; v: number }[] = [];
+    const seen = new Set<number>();
+    const cx0 = Math.max(0, Math.floor((u - radius) * G)), cx1 = Math.min(G - 1, Math.floor((u + radius) * G));
+    const cy0 = Math.max(0, Math.floor((v - radius) * G)), cy1 = Math.min(G - 1, Math.floor((v + radius) * G));
+    for (let cy = cy0; cy <= cy1; cy++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        for (const r of sp.grid.get(cy * G + cx) ?? []) {
+          if (seen.has(r)) continue;
+          seen.add(r);
+          const o = r * 12;
+          const r12 = sp.rec;
+          const ax = r12[o + 2] - r12[o], ay = r12[o + 3] - r12[o + 1];
+          const al = Math.hypot(ax, ay);
+          if (al < 1e-9) continue;
+          let t = ((u - r12[o]) * ax + (v - r12[o + 1]) * ay) / (al * al);
+          if (t < 0 || t > 1) continue;
+          // inward normal of the edge on this side: towards the triangle's third corner
+          let nx = -ay / al, ny = ax / al;
+          if ((r12[o + 4] - r12[o]) * nx + (r12[o + 5] - r12[o + 1]) * ny < 0) { nx = -nx; ny = -ny; }
+          const d = (u - r12[o]) * nx + (v - r12[o + 1]) * ny; // how far inside this island the stamp is
+          if (Math.abs(d) > radius) continue;
+          const bx = r12[o + 8] - r12[o + 6], by = r12[o + 9] - r12[o + 7];
+          const bl = Math.hypot(bx, by);
+          let mx = -by / bl, my = bx / bl;
+          if ((r12[o + 10] - r12[o + 6]) * mx + (r12[o + 11] - r12[o + 7]) * my < 0) { mx = -mx; my = -my; }
+          const k = d * (bl / al); // the same distance on the model, in the other island's UV scale
+          t = Math.min(1, Math.max(0, t));
+          out.push({ key: r, u: r12[o + 6] + bx * t - mx * k, v: r12[o + 7] + by * t - my * k });
+        }
+      }
+    }
+    return out;
   }
 
   /** Seam segments for a material (empty if it has none). */
@@ -832,9 +915,23 @@ export class Studio {
       if (!entry) return null;
       t = new PaintTarget(this.painter, entry.material, this.resolution, this.resolution, this.host ? { detached: true, baseFill: 'clear' } : {});
     }
+    if (this.host && !materialId.startsWith('mask:')) t.backdrop = () => this.host!.baseImage(materialId);
+    const im = this.islandMaps.get(materialId);
+    if (im) t.setIslandMap(im.data, ISLAND_SIZE);
+    t.clipIslands = this.clipIslands;
     this.targets.set(materialId, t);
     this.onTarget?.(materialId, t);
     return t;
+  }
+
+  /** Keep each stroke inside the UV island it is painted on, so paint cannot spill into the gaps or a neighbour. */
+  setClipIslands(on: boolean) {
+    this.clipIslands = on;
+    for (const t of this.targets.values()) t.clipIslands = on;
+  }
+
+  get clipsIslands(): boolean {
+    return this.clipIslands;
   }
 
   /** The material's display name for the UI. */
@@ -936,6 +1033,8 @@ export class Studio {
       flowScale: this.settings.flow,
       opacityScale: this.settings.opacity,
       color: this.settings.color,
+      rotate: this.settings.rotate,
+      angleOffset: this.settings.angle,
       erase,
     });
   }
@@ -981,6 +1080,9 @@ export class Studio {
   // ---- raster painting from either panel --------------------------------
 
   /** Begin a raster stroke at a UV point of a material. */
+  /** Stylus barrel rotation (PointerEvent.twist) of the latest pointer event, for brushes that rotate with the stylus. */
+  twist = 0;
+
   paintDown(materialId: string, u: number, v: number, pressure: number, pointerId: number): boolean {
     const target = this.ensureTarget(materialId);
     if (!target) return false;
@@ -989,7 +1091,8 @@ export class Studio {
     const tipTex = this.painter.tipTexture(brush.tipKey, brush.tip.width, brush.tip.height, brush.tip.mask);
     target.beginStroke(brush, this.strokeSeed++, tipTex);
     this.stroke = { pointerId, materialId, target, smooth: this.settings.stabilizer > 0 ? { u, v } : null };
-    target.sample(u, v, pressure, this.mirrorPoints(u, v));
+    target.twist = this.twist;
+    target.sample(u, v, pressure, this.mirrorPoints(u, v), this.seamCopies(materialId, u, v, target.brushRadiusUv()));
     this.changed();
     return true;
   }
@@ -1013,7 +1116,8 @@ export class Studio {
       uu = st.smooth.u;
       vv = st.smooth.v;
     }
-    st.target.sample(uu, vv, pressure, this.mirrorPoints(uu, vv));
+    st.target.twist = this.twist;
+    st.target.sample(uu, vv, pressure, this.mirrorPoints(uu, vv), this.seamCopies(materialId, uu, vv, st.target.brushRadiusUv()));
   }
 
   /**
@@ -1089,13 +1193,13 @@ export class Studio {
   }
 
   /** The paint layers of every material that has a target, as PNG (sRGB) with their settings. */
-  async exportPaint(): Promise<Record<string, { layers: LayerMeta[]; images: (Blob | null)[] }>> {
-    const out: Record<string, { layers: LayerMeta[]; images: (Blob | null)[] }> = {};
+  async exportPaint(): Promise<Record<string, PaintEntry>> {
+    const out: Record<string, PaintEntry> = {};
     for (const [id, t] of this.targets) {
       const meta: LayerMeta[] = [];
       const images: (Blob | null)[] = [];
       for (const l of t.layers) {
-        meta.push({ kind: l.kind, name: l.name, visible: l.visible, opacity: l.opacity, docLayerId: l.docLayerId });
+        meta.push({ kind: l.kind, name: l.name, visible: l.visible, opacity: l.opacity, blend: l.blend ?? 'normal', clip: l.clip || undefined, lock: l.lockAlpha || undefined, group: l.groupId, docLayerId: l.docLayerId });
         if (l.kind !== 'paint') {
           images.push(null);
           continue;
@@ -1105,20 +1209,20 @@ export class Studio {
         canvas.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(px.buffer as ArrayBuffer), t.width, t.height), 0, 0);
         images.push(await canvas.convertToBlob({ type: 'image/png' }));
       }
-      out[this.nameOf(id)] = { layers: meta, images };
+      out[this.nameOf(id)] = { layers: meta, images, groups: t.groups.map((g) => ({ ...g })) };
     }
     return out;
   }
 
   /** Put saved paint layers back on the materials of the loaded model (matched by name). */
-  async restorePaint(data: Record<string, { layers: LayerMeta[]; images: (Blob | null)[] }>) {
+  async restorePaint(data: Record<string, PaintEntry>) {
     const ids = new Map(this.materialList().map((m) => [m.key, m.id]));
     for (const [key, entry] of Object.entries(data)) {
       const id = ids.get(key);
       const t = id ? this.ensureTarget(id) : null;
       if (!t) continue;
-      const images = await Promise.all(entry.images.map((b) => (b ? createImageBitmap(b) : Promise.resolve(null))));
-      t.restoreLayers(entry.layers, images);
+      const images = await Promise.all(entry.images.map((b) => (b ? createImageBitmap(b, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }) : Promise.resolve(null))));
+      t.restoreLayers(entry.layers, images, entry.groups ?? []);
     }
     this.changed();
   }

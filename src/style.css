@@ -308,3 +308,17 @@ button.paint-cta:disabled { filter: grayscale(.8) brightness(.8); box-shadow: no
 .tx-cat small { opacity: .65; font-size: 11px; }
 .panel .tx-cats .tx-cat.on, .tx-cat.on { background: rgba(255,255,255,.92); color: #14211c; border-color: transparent; font-weight: 600; }
 .pr-hint { margin: 6px 0; font-size: 12px; opacity: .75; }
+
+/* Drag and drop */
+#drop-overlay { position: fixed; inset: 0; z-index: 90; display: grid; place-items: center; background: rgba(8, 14, 20, .55); pointer-events: none; }
+#drop-overlay[hidden] { display: none; }
+#drop-overlay > div { display: grid; gap: 6px; padding: 22px 30px; border: 2px dashed rgba(120, 255, 240, .8); border-radius: 18px; background: rgba(10, 24, 30, .88); color: #e8fffb; text-align: center; font-size: 14px; }
+#drop-overlay strong { font-size: 18px; }
+#drop-overlay span { opacity: .85; }
+#panel-props.drop-target { outline: 3px dashed rgba(120, 255, 240, .9); outline-offset: -6px; }
+
+/* face reactions (Expressions) */
+.panel h4.sub { margin: 12px 0 4px; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink-dim); }
+.react-row { display: grid; grid-template-columns: 1fr auto auto; gap: 6px; align-items: center; margin: 6px 0; }
+.react-row input[type=range], .react-row meter { grid-column: 1 / -1; width: 100%; }
+.react-row meter { height: 6px; }

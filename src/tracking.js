@@ -58,6 +58,7 @@ export const settings = {
   exprGain: 1,       // expression strength
   exprBase: null,    // neutral-face baseline from calibration
   torsoGain: 1.4,    // how strongly shoulders lean/twist the upper body
+  reactions: [],     // recorded faces: { id, expr, vec: {blendshape: score}, sens } -> drives a VRM expression
   exprEnabled: { happy: true, angry: true, sad: true, surprised: true }, // which emotions are auto-detected
   cameraId: '',      // chosen camera ('' = default front camera)
   headBase: null,    // face-position calibration: head rotation while looking at the screen
@@ -160,7 +161,10 @@ export class Tracker {
     const fileset = await FilesetResolver.forVisionTasks('./mediapipe/wasm');
     const face = await createTask(FaceLandmarker, fileset, 'face', {
       numFaces: 1,
-      outputFaceBlendshapes: settings.expressions || settings.mouthBlend, // emotions and the mouth use them
+      outputFaceBlendshapes: true, // emotions, the mouth and recorded face reactions use them
+      minFaceDetectionConfidence: 0.3, // a face far from the camera (full-body framing) is still found
+      minFacePresenceConfidence: 0.3,
+      minTrackingConfidence: 0.3,
       outputFacialTransformationMatrixes: false,
     });
     return new Tracker(fileset, face);
@@ -183,6 +187,7 @@ export class Tracker {
     this.poseAt = -Infinity;
     this.hands = { Left: null, Right: null };
     this.handsAt = -Infinity;
+    this.handSeen = {};
   }
 
   async enablePose() {
@@ -194,12 +199,19 @@ export class Tracker {
     this.pose = null;
   }
   async enableHands() {
-    this.handLm ??= await createTask(HandLandmarker, this.fileset, 'hand', { numHands: 2 });
+    this.handLm ??= await createTask(HandLandmarker, this.fileset, 'hand', {
+      numHands: 2,
+      // stricter than the defaults (0.5): a face, a fist-sized shape or a patch of skin is not a hand
+      minHandDetectionConfidence: 0.7,
+      minHandPresenceConfidence: 0.7,
+      minTrackingConfidence: 0.6,
+    });
   }
   disableHands() {
     this.handLm?.close();
     this.handLm = null;
     this.hands = { Left: null, Right: null };
+    this.handSeen = {};
   }
 
   setLevel(level) {
@@ -207,8 +219,8 @@ export class Tracker {
   }
   /** Call after changing settings.expressions or settings.mouthBlend. */
   setExpressions(on) {
-    this.faceLm.setOptions({ outputFaceBlendshapes: !!(on || settings.mouthBlend) });
-    if (!on) this.blend = null;
+    this.faceLm.setOptions({ outputFaceBlendshapes: true });
+    if (!on && !settings.reactions?.length) this.blend = null;
   }
 
   /** Call once per render frame. At most ONE model runs per camera frame so work never stacks into a long stall. */
@@ -244,7 +256,7 @@ export class Tracker {
             this.faceAt = ts;
           }
         }
-        const cats = settings.expressions ? res.faceBlendshapes?.[0]?.categories : null;
+        const cats = settings.expressions || settings.reactions?.length || reactCapture ? res.faceBlendshapes?.[0]?.categories : null;
         if (cats) {
           const m = {};
           for (const c of cats) m[c.categoryName] = c.score;
@@ -293,7 +305,14 @@ export class Tracker {
         // recent fix, each hand goes to the side whose wrist (or shoulder, if the wrist is out of frame) it is nearest.
         const sides = this.handSides(r, ts);
         pts?.forEach((lm, i) => {
+          if (!this.plausibleHand(r, i, ts)) return;
           const side = sides[i];
+          // a new hand must show up on a couple of detections in a row before it is believed: a one-frame ghost
+          // (a face, a patch of skin) never moves the avatar's fingers
+          const seen = (this.handSeen[side] ??= { n: 0, at: -Infinity });
+          seen.n = ts - seen.at < 450 ? seen.n + 1 : 1;
+          seen.at = ts;
+          if (seen.n < 3) return;
           out[side] = Kalidokit.Hand.solve(lm, side === 'Left' ? 'Right' : 'Left');
           out[side].world = r.worldLandmarks?.[i] ?? null; // metric, for the 3D arm and finger solver
           out[side].img = r.landmarks?.[i] ?? null;
@@ -302,6 +321,26 @@ export class Tracker {
         this.handsAt = ts;
       });
     }
+  }
+
+  /** Rejects detections that are unlikely to be a real hand. */
+  plausibleHand(r, i, ts) {
+    const score = r.handedness?.[i]?.[0]?.score ?? 1;
+    if (score < 0.75) return false;
+    const img = r.landmarks?.[i];
+    if (!img) return false;
+    let x0 = 1, x1 = 0, y0 = 1, y1 = 0;
+    for (const p of img) { x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x); y0 = Math.min(y0, p.y); y1 = Math.max(y1, p.y); }
+    if (Math.max(x1 - x0, y1 - y0) < 0.04) return false; // a speck
+    // the body model's view: a hand has to be somewhere near an arm. Far from both wrists and shoulders is a ghost.
+    const pose = this.pose;
+    if (pose?.lm && ts - this.poseAt < 600 && pose.vis.shoulders) {
+      const asp = (pose.size?.w || 16) / (pose.size?.h || 9);
+      const w = img[0];
+      const near = [11, 12, 15, 16].some((k) => Math.hypot((w.x - pose.lm[k].x) * asp, w.y - pose.lm[k].y) < 0.55);
+      if (!near) return false;
+    }
+    return true;
   }
 
   /** 'Left' / 'Right' (the person's own side) for each detected hand. */
@@ -697,6 +736,69 @@ export function startExpressionCalibration(onDone) {
   calib = { n: 0, sum: { happy: 0, angry: 0, sad: 0, surprised: 0 }, onDone };
 }
 
+// ---------------------------------------------------------------------------
+// Face reactions: record a face once, and whenever your face matches it, a chosen VRM expression turns on.
+// ---------------------------------------------------------------------------
+const SKIP_KEY = /^(_neutral|eyeBlink|eyeLook)/; // blinking and gaze are tracked on their own
+let reactCapture = null;
+const reactLevel = new Map(); // reaction id -> 0..1, smoothed
+let lastReactAt = -1;
+
+/** Average ~1 s of blendshapes, then call back with { blendshape: score } (the strong ones only). */
+export function recordReaction(onDone) {
+  reactCapture = { n: 0, sum: {}, onDone, at: -1 };
+}
+export const isRecordingReaction = () => !!reactCapture;
+export const reactionLevel = (id) => reactLevel.get(id) ?? 0;
+
+/** How well the live face `m` matches a recorded vector `r`: 0 (not at all) .. 1 (the same face). */
+export function matchReaction(m, r) {
+  let want = 0;
+  let got = 0;
+  let extra = 0;
+  for (const k of Object.keys(m)) {
+    if (SKIP_KEY.test(k)) continue;
+    const l = m[k] ?? 0;
+    const v = r[k] ?? 0;
+    if (v > 0) {
+      want += v;
+      got += Math.min(l, v) * (l > v * 1.6 ? 0.8 : 1); // far past the recording is a different face
+    } else if (l > 0.2) extra += l - 0.2; // a strong shape that was not in the recording
+  }
+  if (want <= 0) return 0;
+  return clamp(got / want - extra * 0.6, 0, 1);
+}
+
+function stepReactions(vrm, tracker, fresh) {
+  const em = vrm?.expressionManager;
+  const list = settings.reactions ?? [];
+  if (reactCapture && fresh && tracker?.blend && tracker.blendAt !== reactCapture.at) {
+    const c = reactCapture;
+    c.at = tracker.blendAt;
+    for (const [k, v] of Object.entries(tracker.blend)) if (!SKIP_KEY.test(k)) c.sum[k] = (c.sum[k] ?? 0) + v;
+    if (++c.n >= 20) {
+      const vec = {};
+      for (const [k, v] of Object.entries(c.sum)) if (v / c.n >= 0.06) vec[k] = +(v / c.n).toFixed(3);
+      reactCapture = null;
+      c.onDone?.(vec);
+    }
+  }
+  const newData = tracker && tracker.blendAt !== lastReactAt;
+  if (newData) lastReactAt = tracker.blendAt;
+  for (const r of list) {
+    let target = 0;
+    if (fresh && tracker?.blend && r.vec && Object.keys(r.vec).length && !reactCapture) {
+      const score = matchReaction(tracker.blend, r.vec);
+      const lo = 0.82 - (r.sens ?? 0.5) * 0.4; // sensitivity 0..1 -> start at 0.82 .. 0.42
+      target = clamp((score - lo) / 0.15, 0, 1);
+    }
+    const cur = reactLevel.get(r.id) ?? 0;
+    const next = lerp(cur, target, target > cur ? 0.35 : 0.15);
+    reactLevel.set(r.id, next);
+    if (em && r.expr && em.getExpression(r.expr)) em.setValue(r.expr, Math.max(next, em.getValue(r.expr) ?? 0));
+  }
+}
+
 export function applyExpressions(vrm, tracker, fresh) {
   const em = vrm?.expressionManager;
   if (!em) return;
@@ -741,6 +843,7 @@ export function applyExpressions(vrm, tracker, fresh) {
     emo[k] = lerp(emo[k], emoTarget[k], emoTarget[k] > emo[k] ? 0.25 : 0.12); // quick on, slower off
     if (em.getExpression(k)) em.setValue(k, emo[k]);
   }
+  stepReactions(vrm, tracker, fresh); // after the automatic emotions, so a recorded face wins
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@
     "dev": "npm run prepare-assets && vite",
     "build": "npm run prepare-assets && vite build",
     "preview": "vite preview",
+    "i18n:check": "node scripts/i18n-check.mjs",
     "typecheck:studio": "tsc -p src/studio/tsconfig.json"
   },
   "dependencies": {

@@ -10,7 +10,10 @@ export interface Brush {
   tip: Tip;
   size: number;
   spacing: number;
+  /** Degrees: the tip's own angle, or the offset added to the stroke direction / stylus rotation. */
   angle: number;
+  /** What turns the tip: nothing, the direction the stroke travels, or the stylus' barrel rotation. */
+  rotate: 'fixed' | 'direction' | 'stylus';
   randomness: number;
   density: number;
   ratio: number;
@@ -52,7 +55,7 @@ export function brushFromPreset(
   preset: BrushPreset | null,
   tip: Tip,
   tipKey: string,
-  opts: { size: number; flowScale?: number; opacityScale?: number; color: string; erase: boolean; spacing?: number }
+  opts: { rotate?: Brush['rotate']; angleOffset?: number; size: number; flowScale?: number; opacityScale?: number; color: string; erase: boolean; spacing?: number }
 ): Brush {
   const p = preset;
   return {
@@ -62,7 +65,8 @@ export function brushFromPreset(
     // the preset's relative size scales the slider (see BrushPreset.sizeScale)
     size: Math.max(1, opts.size * (p?.sizeScale ?? 1)),
     spacing: opts.spacing ?? p?.spacing ?? 0.1,
-    angle: p?.angle ?? 0,
+    angle: (p?.angle ?? 0) + (opts.angleOffset ?? 0),
+    rotate: opts.rotate ?? 'fixed',
     randomness: p?.randomness ?? 0,
     density: p?.density ?? 1,
     ratio: p?.ratio ?? 1,

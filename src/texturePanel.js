@@ -1,3 +1,4 @@
+import { BLEND_MODES } from './studio/paint/blend.ts';
 import { MEDIA_ACCEPT } from './media.js';
 import { icon } from './icons.js';
 import { MAX_LAYERS } from './flatMaterial.js';
@@ -157,6 +158,10 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
         h('button', { type: 'button', 'aria-pressed': String(l.mode === 'uv'), onclick: () => manager.setMode(g, 'uv', l) }, 'Follow UV')
       ),
       fileRow(g, 'Add texture', l.layer, 'layer', l),
+      h('div', { class: 'fr', title: 'How this layer mixes with the texture and the layers below it' },
+        h('span', { class: 'fl' }, 'Blend'),
+        h('select', { 'aria-label': `Layer ${i + 1} blend mode`, onchange: (ev) => manager.setBlend(g, ev.target.value, l) },
+          ...BLEND_MODES.map(([id, label]) => h('option', { value: id, selected: (l.blend ?? 'normal') === id }, label)))),
       opacityRow(g, 'effect', !l.layer, l),
       speedRow(g, 'layer', l.layer, l),
       fileRow(g, 'Mask', l.mask, 'mask', l),

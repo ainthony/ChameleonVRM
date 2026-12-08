@@ -1,4 +1,7 @@
 import { solveArm } from './limbs.js';
+import { initI18n, bindLangSelect, t } from './i18n/index.js';
+import { unzip } from './unzip.js';
+import { initDropZone } from './dropZone.js';
 import * as THREE from 'three';
 import { loadVRM, disposeVRM } from './avatar.js';
 import { applyFlatShading, screenSize, setLighting } from './flatMaterial.js';
@@ -17,6 +20,8 @@ import {
   applyPoseRig,
   applyHandRigs,
   applyExpressions,
+  recordReaction,
+  reactionLevel,
   startExpressionCalibration,
   startPositionCalibration,
   resetPositionCalibration,
@@ -31,6 +36,7 @@ import {
 } from './tracking.js';
 import { loadPrefs, savePrefs, saveFile, loadFile, removeFile } from './storage.js';
 import { makeZip } from './zip.js';
+import { readProject, fileHash } from './project.js';
 import {
   listSaved, saveAvatar, loadSaved, deleteSaved, setSavedThumb, migrateLegacy, textureSig,
   fetchExamples, fetchExampleFile, fetchExampleAsset, fetchPreset, exampleThumb, setExampleThumb,
@@ -359,19 +365,28 @@ async function showAvatar(file, item) {
     // Re-applies this model's saved choices; an example's preset is applied only the first time it is opened.
     const texturesReady = textures
       .attach(vrm, textureSig(file))
-      .then(() => item.preset && !textures.hasSavedState() && textures.applyPreset(item.preset, assetLoader(item)))
+      .then(async () => {
+        if (!item.preset) return;
+        if (item.force) textures.resetAll(); // a dropped bundle always shows its look
+        else if (textures.hasSavedState()) return;
+        await textures.applyPreset(item.preset, assetLoader(item));
+      })
       .catch((err) => console.error('[textures]', err));
     const propsReady = props
       .attach(vrm, textureSig(file))
-      .then(() => item.preset?.props && !props.hasSavedState() && props.applyList(item.preset.props, assetLoader(item)))
+      .then(() => item.preset?.props && (item.force || !props.hasSavedState()) && props.applyList(item.preset.props, assetLoader(item)))
       .catch((err) => console.error('[props]', err));
     // Undo starts from how the avatar looks once its saved choices (or the example's look) are on.
-    Promise.all([texturesReady, propsReady]).then(() => seq === showSeq && history.reset());
+    Promise.all([texturesReady, propsReady]).then(() => {
+      item.force = false;
+      if (seq === showSeq) history.reset();
+    });
     restBody(vrm, 1); // snap straight to arms-down instead of the T-pose
     frameAvatar();
     applyView();
     needThumb = hasThumb(item) ? 0 : 100; // a preview picture is taken a moment after loading
 
+    renderReactions();
     const em = vrm.expressionManager;
     const eyeMode = vrm.lookAt?.applier?.constructor?.type ?? 'none';
     const missing = ['blink', 'aa', 'lookUp', 'lookLeft'].filter((n) => !em?.getExpression(n));
@@ -435,10 +450,18 @@ const avatars = initAvatarPanel({
 });
 
 /** Preset files are named relative to the preset itself (it may sit in a sub-folder of public/avatars). */
-const assetLoader = (item) => (path) => fetchExampleAsset((item.ex?.preset?.replace(/[^/]*$/, '') ?? '') + path);
+const assetLoader = (item) => (path) => {
+  if (item.assets) {
+    // files that came in a dropped zip
+    const f = item.assets.get(path.toLowerCase()) ?? item.assets.get(path.split('/').pop().toLowerCase());
+    if (!f) throw new Error(`Missing preset file ${path}`);
+    return f;
+  }
+  return fetchExampleAsset((item.ex?.preset?.replace(/[^/]*$/, '') ?? '') + path);
+};
 
 function syncAvatarFooter() {
-  $('av-restore').hidden = !(active?.kind === 'example' && active.preset);
+  $('av-restore').hidden = !active?.preset;
   $('av-export').disabled = !vrm;
   $('ex-go').disabled = !vrm;
   const note = $('av-copyright');
@@ -479,19 +502,19 @@ async function selectAvatar(key) {
   syncAvatarFooter();
 }
 
-async function onModelPicked(file) {
+async function onModelPicked(file, bundle = null) {
   const kind = await sniff(file);
   if (kind === 'unity') return toast(VSF_HELP, 12000);
   if (kind !== 'glb') return toast('That doesn\'t look like a .vrm file.', 6000);
   let item;
   try {
     const entry = await saveAvatar(file);
-    item = { key: `saved:${entry.id}`, kind: 'saved', entry, file };
+    item = { key: `saved:${entry.id}`, kind: 'saved', entry, file, ...bundle };
     prefs.lastAvatar = item.key;
     persist();
   } catch (err) {
     console.warn('[avatars] save failed', err);
-    item = { key: null, kind: 'temp', file };
+    item = { key: null, kind: 'temp', file, ...bundle };
     toast('Loaded, but this browser had no room to save it. It will be gone after a reload.', 8000);
   }
   active = item;
@@ -499,6 +522,74 @@ async function onModelPicked(file) {
   await showAvatar(file, item);
   avatars.render();
   syncAvatarFooter();
+}
+
+/** A dropped example .zip: the .vrm, its preset (saved look) and the files the preset uses. */
+/** Wait until the avatar that was just loaded has its textures listed (the painter works on those). */
+async function waitForTextures() {
+  const until = performance.now() + 60000;
+  while (performance.now() < until && !(vrm && textures.groups.length)) await new Promise((r) => setTimeout(r, 250));
+  await new Promise((r) => setTimeout(r, 1500));
+}
+
+/** A .cvrmpaint: its model is loaded first when the file carries one and it is not the avatar on screen. */
+async function applyPaintProject(project) {
+  const m = project.meta.model;
+  const loaded = active?.file ? await fileHash(active.file) : null;
+  if (project.modelFile && (!loaded || (m?.sha256 && loaded !== m.sha256))) {
+    await onModelPicked(project.modelFile, {});
+    await waitForTextures();
+  }
+  await paintStudio.applyProject(project);
+}
+
+async function onProjectDropped(file) {
+  toast(`Reading ${file.name}…`, 0);
+  try {
+    await applyPaintProject(await readProject(file));
+  } catch (err) {
+    toast(err.message, 6000);
+  }
+}
+
+async function onBundleDropped(zipFile) {
+  toast(`Reading ${zipFile.name}…`, 0);
+  let entries;
+  try {
+    entries = await unzip(zipFile);
+  } catch (err) {
+    return toast(err.message, 6000);
+  }
+  const names = [...entries.keys()].filter((n) => !/(^|\/)(__MACOSX\/|\._|\.DS_Store)/.test(n));
+  const vrmName = names.find((n) => /\.vrm$/i.test(n));
+  const projectName = names.find((n) => /\.cvrmpaint$/i.test(n));
+  if (!vrmName) return toast('There is no .vrm file in that zip.', 6000);
+  const presetName = names.find((n) => /\.preset\.json$/i.test(n)) ?? names.find((n) => /preset[^/]*\.json$/i.test(n)) ?? names.find((n) => /\.json$/i.test(n));
+  let preset = null;
+  if (presetName) {
+    try { preset = JSON.parse(new TextDecoder().decode(entries.get(presetName))); } catch { toast('The saved look in that zip could not be read. Loading the model only.', 6000); }
+  }
+  // files are named relative to the preset, as in public/avatars
+  const dir = presetName ? presetName.replace(/[^/]*$/, '') : '';
+  const assets = new Map();
+  for (const n of names) {
+    if (n === vrmName || n === presetName || n === projectName) continue;
+    const f = new File([entries.get(n)], n.split('/').pop());
+    assets.set((dir && n.startsWith(dir) ? n.slice(dir.length) : n).toLowerCase(), f);
+    if (!assets.has(f.name.toLowerCase())) assets.set(f.name.toLowerCase(), f);
+  }
+  const vrmFile = new File([entries.get(vrmName)], vrmName.split('/').pop(), { type: 'model/gltf-binary' });
+  await onModelPicked(vrmFile, { preset, assets, force: !!preset });
+  if (projectName) {
+    // painted layers saved with the example (paint only: the model in the zip is the one it is matched to)
+    try {
+      const project = await readProject(new Blob([entries.get(projectName)]));
+      await waitForTextures();
+      await paintStudio.applyProject(project);
+    } catch (err) {
+      toast(`The paint project in that zip could not be opened: ${err.message}`, 6000);
+    }
+  }
 }
 
 async function exportExample() {
@@ -565,7 +656,7 @@ $('ex-go').addEventListener('click', async () => {
   }
 });
 $('av-restore').addEventListener('click', async () => {
-  if (active?.kind !== 'example' || !active.preset) return;
+  if (!active?.preset) return;
   await history.batch(async () => {
     textures.resetAll();
     await textures.applyPreset(active.preset, assetLoader(active));
@@ -612,12 +703,6 @@ $('av-url-form').addEventListener('submit', async (e) => {
   } catch (err) {
     toast(err.message, 9000);
   }
-});
-window.addEventListener('dragover', (e) => e.preventDefault());
-window.addEventListener('drop', (e) => {
-  e.preventDefault();
-  const f = e.dataTransfer?.files?.[0];
-  if (f) onModelPicked(f);
 });
 
 $('bg').value = prefs.bg;
@@ -691,6 +776,68 @@ $('calib').addEventListener('click', () => {
     toast('Calibrated. Your resting face is now neutral.');
   });
 });
+
+// Face reactions: record a face, pick the VRM expression it turns on.
+const reactList = $('react-list');
+function expressionChoices() {
+  const names = Object.keys(vrm?.expressionManager?.expressionMap ?? {});
+  return names.filter((n) => !/^(blink|blinkLeft|blinkRight|lookUp|lookDown|lookLeft|lookRight|neutral)$/i.test(n));
+}
+function renderReactions() {
+  reactList.textContent = '';
+  const choices = expressionChoices();
+  for (const r of settings.reactions) {
+    const row = document.createElement('div');
+    row.className = 'react-row';
+    const sel = document.createElement('select');
+    const opts = choices.includes(r.expr) || !r.expr ? choices : [r.expr, ...choices];
+    for (const n of opts) sel.add(new Option(n, n));
+    sel.value = r.expr ?? opts[0] ?? '';
+    sel.onchange = () => { r.expr = sel.value; persist(); };
+    const rec = document.createElement('button');
+    rec.type = 'button';
+    const has = r.vec && Object.keys(r.vec).length;
+    rec.textContent = t(has ? 'Re-record' : 'Record');
+    rec.onclick = () => {
+      if (!tracking) return toast(t('Start the camera first, then pull the face you want to record.'), 5000);
+      toast(t('Pull the face now and hold it…'), 0);
+      setTimeout(() => recordReaction((vec) => {
+        r.vec = vec;
+        persist();
+        renderReactions();
+        toast(t('Recorded. That face now triggers {0}.', r.expr), 4000);
+      }), 1500);
+    };
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.textContent = '✕';
+    del.title = t('Remove');
+    del.onclick = () => { settings.reactions = settings.reactions.filter((x) => x !== r); persist(); renderReactions(); };
+    const sens = document.createElement('input');
+    sens.type = 'range'; sens.min = '0'; sens.max = '1'; sens.step = '0.05'; sens.value = String(r.sens ?? 0.5);
+    sens.title = t('Sensitivity');
+    sens.oninput = () => { r.sens = +sens.value; };
+    sens.onchange = persist;
+    const meter = document.createElement('meter');
+    meter.min = 0; meter.max = 1; meter.value = 0; meter.dataset.react = r.id;
+    meter.title = t(has ? 'Recorded' : 'Not recorded yet');
+    row.append(sel, rec, del, sens, meter);
+    reactList.append(row);
+  }
+}
+$('react-add').addEventListener('click', () => {
+  const used = new Set(settings.reactions.map((r) => r.expr));
+  const expr = expressionChoices().find((n) => !used.has(n)) ?? expressionChoices()[0] ?? '';
+  settings.reactions = [...settings.reactions, { id: `r${Date.now().toString(36)}`, expr, vec: null, sens: 0.5 }];
+  persist();
+  renderReactions();
+});
+if (!Array.isArray(settings.reactions)) settings.reactions = [];
+renderReactions();
+setInterval(() => {
+  if (!settings.reactions.length) return;
+  for (const m of reactList.querySelectorAll('meter[data-react]')) m.value = reactionLevel(m.dataset.react);
+}, 120);
 
 function applyPerf() {
   tracker?.setLevel(level);
@@ -780,6 +927,7 @@ $('light-reset').addEventListener('click', () => history.record());
 
 window.addEventListener('keydown', async (e) => {
   if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+  if (document.body.classList.contains('painting')) return; // the painter has its own undo; this one would also bring hidden textures back
   const k = e.key.toLowerCase();
   const redo = (k === 'z' && e.shiftKey) || k === 'y';
   const undo = k === 'z' && !e.shiftKey;
@@ -796,7 +944,7 @@ window.addEventListener('keydown', async (e) => {
 // Which emotions are auto-detected.
 const emoBoxes = [...document.querySelectorAll('[data-emo]')];
 function syncExprSummary() {
-  const on = emoBoxes.filter((b) => b.checked).map((b) => b.parentElement.textContent.trim());
+  const on = emoBoxes.filter((b) => b.checked).map((b) => b.dataset.emo[0].toUpperCase() + b.dataset.emo.slice(1));
   $('expr-sum').textContent = on.length === emoBoxes.length ? 'all' : on.length ? on.join(', ') : 'none';
 }
 for (const b of emoBoxes) {
@@ -858,7 +1006,7 @@ for (const name of Object.keys(panels)) {
 }
 document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => setPanel(b.dataset.close, false)));
 
-initPropsPanel({
+const propsUi = initPropsPanel({
   list: $('pr-list'),
   count: $('pr-count'),
   addBtn: $('pr-add'),
@@ -867,6 +1015,23 @@ initPropsPanel({
   urlInput: $('pr-url'),
   fetchRemote,
   manager: props,
+  toast,
+});
+
+// Drag and drop: .vrm = avatar, .zip = an example bundle (avatar + its look), images / GIFs / videos / .glb = props
+initDropZone({
+  overlay: $('drop-overlay'),
+  propsPanel: $('panel-props'),
+  openProps: () => { if (panels.props.hidden) setPanel('props', true); },
+  onVrm: (f) => onModelPicked(f),
+  onZip: (f) => onBundleDropped(f),
+  onProject: (f) => onProjectDropped(f),
+  onProps: async (files) => {
+    if (!vrm) return toast('Load a model first, then drop props on it.', 4000);
+    if (panels.props.hidden) setPanel('props', true);
+    await propsUi.addFiles(files);
+  },
+  busy: () => document.body.classList.contains('painting'),
   toast,
 });
 
@@ -1204,7 +1369,7 @@ trackBtn.addEventListener('click', () => {
   settings.trackView = !settings.trackView;
   trackBtn.setAttribute('aria-pressed', String(settings.trackView));
   persist();
-  toast(settings.trackView ? 'Tracking view on (landmarks only, not in picture-in-picture).' : 'Tracking view off.');
+  toast(settings.trackView ? 'Tracking view on (landmarks only).' : 'Tracking view off.');
 });
 const freezeBtn = $('btn-freeze');
 freezeBtn.addEventListener('click', () => {
@@ -1306,6 +1471,8 @@ renderer.setAnimationLoop(() => {
 });
 
 // ----------------------------------------------------------------- boot ----
+bindLangSelect(document.getElementById('lang'));
+initI18n();
 bootAvatar();
 
 // Test/debug handle: only exists when the page is opened with #debug.

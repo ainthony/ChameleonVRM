@@ -123,8 +123,7 @@ export function initExportPanel({ list, propsList, texCount, propCount, sizeSele
       flat += k.layers.length;
       other += (e.replace && k.replace) + (e.recolour && k.recolour) + (e.colorize && k.colorize) + (e.opacity && k.opacity) + (e.hidden && k.hidden) + (e.paint && k.paint);
     }
-    const s = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
-    summary.textContent = `${s(flat, 'layer')} flattened, ${s(other, 'other edit')}, ${s(o.propCount, 'prop')} exported.`;
+    summary.textContent = `Layers flattened: ${flat} · other edits: ${other} · props: ${o.propCount}`;
   }
 
   /** The options object exportVrm takes. */

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { BLEND_MODES, blendIndex } from './studio/paint/blend.ts';
 import { loadMedia } from './media.js';
 import { loadFile, saveFile, removeFile } from './storage.js';
 import { whiteTexture, MAX_LAYERS } from './flatMaterial.js';
@@ -53,7 +54,8 @@ export function colorizeColor(c, t) {
   c.lerpColors(src, c, t.amount);
 }
 
-export const newLayer = (id) => ({ id, on: false, mode: 'screen', opacity: 1, speed: 1, layer: null, mask: null });
+const validBlend = (id) => (BLEND_MODES.some((m) => m[0] === id) ? id : 'normal');
+export const newLayer = (id) => ({ id, on: false, mode: 'screen', blend: 'normal', opacity: 1, speed: 1, layer: null, mask: null });
 /** Storage name of a file slot. Layer 0 keeps the original names ('layer', 'mask') so older saves still load. */
 const slotName = (layer, kind) => (kind === 'replace' ? 'replace' : layer.id === 0 ? kind : `${kind}${layer.id}`);
 const disposeLayer = (l) => {
@@ -228,7 +230,7 @@ export class TextureManager {
     try {
       const state = {};
       for (const g of this.groups) {
-        const custom = g.layers.length > 1 || g.layers[0].id !== 0 || g.layers.some((l) => l.on || l.mode !== 'screen' || l.opacity !== 1 || l.speed !== 1);
+        const custom = g.layers.length > 1 || g.layers[0].id !== 0 || g.layers.some((l) => l.on || l.mode !== 'screen' || (l.blend ?? 'normal') !== 'normal' || l.opacity !== 1 || l.speed !== 1);
         if (g.hidden || g.paintVisible === false || g.opacity !== 1 || g.replaceOpacity !== 1 || g.replaceSpeed !== 1 || hslActive(g.hsl) || tintActive(g.tint) || custom) {
           state[g.key] = {
             hidden: g.hidden,
@@ -239,7 +241,7 @@ export class TextureManager {
             tint: { ...g.tint },
             replaceSpeed: g.replaceSpeed,
             nextId: g.nextId,
-            layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, opacity: l.opacity, speed: l.speed })),
+            layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, blend: l.blend, opacity: l.opacity, speed: l.speed })),
           };
         }
       }
@@ -264,7 +266,7 @@ export class TextureManager {
       replaceSpeed: g.replaceSpeed,
       nextId: g.nextId,
       replace: g.replace?.file ?? null,
-      layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, opacity: l.opacity, speed: l.speed, layer: l.layer?.file ?? null, mask: l.mask?.file ?? null })),
+      layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, blend: l.blend, opacity: l.opacity, speed: l.speed, layer: l.layer?.file ?? null, mask: l.mask?.file ?? null })),
     }));
   }
 
@@ -299,7 +301,7 @@ export class TextureManager {
       const old = g.layers;
       const next = s.layers.map((ls) => {
         const l = old.find((x) => x.id === ls.id) ?? newLayer(ls.id);
-        Object.assign(l, { on: ls.on, mode: ls.mode, opacity: ls.opacity, speed: ls.speed });
+        Object.assign(l, { on: ls.on, mode: ls.mode, blend: validBlend(ls.blend), opacity: ls.opacity, speed: ls.speed });
         return l;
       });
       for (const l of old) {
@@ -354,6 +356,7 @@ export class TextureManager {
           ...newLayer(Number.isInteger(l.id) ? l.id : 0),
           on: !!l.on,
           mode: l.mode === 'uv' ? 'uv' : 'screen',
+          blend: validBlend(l.blend),
           opacity: unit(l.opacity),
           speed: num(l.speed, 0, 4, 1),
         }));
@@ -446,6 +449,7 @@ export class TextureManager {
         fx[`uMask${i}`].value = l?.maskLive ?? l?.mask?.texture ?? whiteTexture();
         fx[`uHasMask${i}`].value = l?.maskLive || l?.mask ? 1 : 0;
         fx[`uAlpha${i}`].value = l ? l.opacity : 1;
+        fx[`uBlend${i}`].value = l ? blendIndex(l.blend) : 0;
       }
     }
 
@@ -533,6 +537,13 @@ export class TextureManager {
 
   setMode(g, mode, layer = g.layers[0]) {
     layer.mode = mode;
+    this.apply(g);
+    this.save();
+    this.emit();
+  }
+
+  setBlend(g, blend, layer = g.layers[0]) {
+    layer.blend = validBlend(blend);
     this.apply(g);
     this.save();
     this.emit();
@@ -739,6 +750,7 @@ export class TextureManager {
       for (const [i, spec] of specs.entries()) {
         const l = g.layers[i];
         if (spec.mode) l.mode = spec.mode === 'uv' ? 'uv' : 'screen';
+        if (spec.blend) l.blend = validBlend(spec.blend);
         if (typeof spec.opacity === 'number') l.opacity = unit(spec.opacity);
         if (typeof spec.speed === 'number') l.speed = num(spec.speed, 0, 4, 1);
         if (spec.layer && !(await load(g, 'layer', spec.layer, l))) return;
@@ -784,6 +796,7 @@ export class TextureManager {
       for (const l of g.layers) {
         if (!l.layer) continue;
         const spec = { layer: await grab(g, slotName(l, 'layer')), mode: l.mode, on: l.on };
+        if (l.blend && l.blend !== 'normal') spec.blend = l.blend;
         if (l.opacity !== 1) spec.opacity = r2(l.opacity);
         if (l.speed !== 1) spec.speed = r2(l.speed);
         if (l.mask) spec.mask = await grab(g, slotName(l, 'mask'));

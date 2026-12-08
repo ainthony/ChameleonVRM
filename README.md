@@ -25,6 +25,10 @@ Where it lives: `src/studio/` (TypeScript, `npm run typecheck:studio`) is loaded
 
 Notes: the painter paints the original texture (recolour / replace / effect layers still show on the model but not on the UV picture). Props without a picture (colour only) cannot be painted. Resolution of new paint layers is chosen in the painter header (default 2048). Vector handles are shown on the UV texture only, since the avatar can move.
 
+### Project files
+
+*Save project* (painter header) writes a `.cvrmpaint` file: a zip with `project.json` and one PNG per paint layer. Opening it (button or drag and drop) restores every layer, vector path and painter setting, so the work stays editable. It stores the paint only and is matched to your model by hash; tick *Include the model* to embed the `.vrm`. Put a `.cvrmpaint` in an example zip next to the `.vrm` to ship painted layers without duplicating the model.
+
 ## Run
 
 ```bash
@@ -49,3 +53,17 @@ Bind `Blink` and the `A I U E O` mouth shapes, and bind stylised eyes to the `Lo
 Code is MIT ([LICENSE](LICENSE)). Example avatars and artwork belong to their creators (see `public/avatars/COPYRIGHT.md`).
 
 Built with three.js, @pixiv/three-vrm, Kalidokit and MediaPipe.
+
+## Languages
+
+The interface is available in English, 日本語, Español and 简体中文 (Settings > Language). The text is written in English in the code; each other language is a file in `src/i18n/` (`ja.js`, `es.js`, `zh.js`) that maps the English text to its translation, and a small translator swaps it on the page, so new screens work without extra calls. To add a language:
+
+1. Copy `src/i18n/es.js` to `src/i18n/xx.js` and translate the values. `{0}`, `{1}` stand for names or numbers that change.
+2. Add `{ code: 'xx', name: 'Name', load: () => import('./xx.js') }` to `LANGS` in `src/i18n/index.js`.
+3. Run `npm run i18n:check` to see what is still missing.
+
+New interface text goes into `src/i18n/keys.json` so the check can see it. Text without an entry simply stays English.
+
+## Sharing an example as a zip
+
+Open an avatar, set up its look, then **Avatars > Export example**. Share the zip (a video description, a Word tutorial). Anyone can drag it onto ChameleonVRM to load the avatar with the look already applied. This also works for models whose licence does not allow hosting them with the app. A `.vrm` dropped on its own loads the avatar; images, GIFs, videos and `.glb` files dropped on the page become props.

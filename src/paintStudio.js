@@ -1,6 +1,8 @@
 import paintHtml from './paintUi.html?raw';
 import paintCss from './paintUi.css?raw';
 import { textureSig } from './avatarLibrary.js';
+import { buildProject, readProject, fileHash, PROJECT_EXT } from './project.js';
+import { t } from './i18n/index.js';
 
 /**
  * Texture painting. The painter (src/studio, loaded the first time it is opened) runs inside this page on the
@@ -132,11 +134,79 @@ export function initPaintStudio({ manager, props, getActive, toast, scene, rende
 
   function wireButtons() {
     el('done').onclick = () => close();
+    el('pjSave').onclick = () => saveProject();
+    el('pjOpen').onclick = () => el('pjFile').click();
+    el('pjFile').onchange = async (e) => {
+      const f = e.target.files?.[0];
+      e.target.value = '';
+      if (f) await openProject(f);
+    };
     el('pbPause').onclick = () => { controls.toggleFreeze(); updateButtons(); };
     el('pbCam').onclick = async () => { await controls.toggleCamera(); updateButtons(); };
     el('pbTpose').onclick = () => { controls.tpose(); updateButtons(); };
     el('pbReset').onclick = () => { controls.resetPosition(); updateButtons(); };
     el('togLeft').title = 'Show or hide the textures panel';
+  }
+
+  // ---------------------------------------------------------------- project files ----
+  /** Save the paint as a .cvrmpaint: asks where to put it when the browser can, otherwise downloads it. */
+  async function saveProject() {
+    const a = getActive();
+    if (!a?.file || !api) return toast(t('Load a model first.'));
+    const name = `${a.file.name.replace(/\.[^.]+$/, '')}${PROJECT_EXT}`;
+    let handle = null;
+    if (window.showSaveFilePicker) {
+      try { // asked first, while the click still counts as a user action
+        handle = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: 'ChameleonVRM paint project', accept: { 'application/zip': [PROJECT_EXT] } }] });
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
+      }
+    }
+    try {
+      const blob = await buildProject({ data: await api.exportProject(), file: a.file, includeModel: el('pjModel').checked });
+      if (handle) {
+        const w = await handle.createWritable();
+        await w.write(blob);
+        await w.close();
+      } else {
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = name;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+      }
+      toast(t('Saved {0}.', handle?.name ?? name), 4000);
+    } catch (err) {
+      console.error(err);
+      toast(`Couldn't save: ${err.message}`, 6000);
+    }
+  }
+
+  /** Apply a read project to the loaded model. The painter is opened out of sight when it is not already. */
+  async function applyProject(project) {
+    const a = getActive();
+    if (!a?.file) return toast(t('Load a model first.'));
+    const m = project.meta.model;
+    const same = m?.sha256 ? (await fileHash(a.file)) === m.sha256 : m && m.name === a.file.name && m.size === a.file.size;
+    const keys = new Set(manager.groups.map((g) => g.key));
+    const fits = Object.keys(project.data.paint).filter((k) => keys.has(k)).length;
+    if (!same && !fits) return toast(t('That project is for a different model ({0}). Load that model first.', m?.name ?? '?'), 7000);
+    if (!(await ensureWorkspace())) return;
+    const wasOpen = open;
+    if (!wasOpen) await api.open(textureSig(a.file), epoch, null);
+    const n = await api.importProject(project.data);
+    if (!wasOpen) await api.close();
+    toast(t('Project opened. {0} textures restored.', n), 4000);
+  }
+
+  async function openProject(file) {
+    try {
+      await applyProject(await readProject(file));
+    } catch (err) {
+      toast(t(err.message), 6000);
+    }
   }
 
   function updateButtons() {
@@ -201,6 +271,8 @@ export function initPaintStudio({ manager, props, getActive, toast, scene, rende
 
   return {
     open: (groupId) => show(groupId),
+    openProject,
+    applyProject,
     close,
     /** Called every frame by the app, after the avatar is posed and before it renders. */
     frame() { if (open && api) api.frame(); },
