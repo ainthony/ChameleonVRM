@@ -67,8 +67,9 @@ export const defaultKeep = (g) => {
 };
 
 /**
- * Hidden textures: drop the primitives that use them. A mesh left with nothing is detached from its nodes
- * (the mesh itself stays in the file so references to it, like VRM 0 blend shape binds, still resolve).
+ * Hidden textures: drop the primitives that use them. A mesh left with nothing is detached from its nodes, and the
+ * expression binds / first-person annotations that pointed at it are dropped too (a VRM 1.0 bind names a node, and a
+ * node with no mesh makes three-vrm's expression loader throw; a VRM 0.x bind names the mesh, which would only warn).
  */
 function removeHidden(json, hidden) {
   if (!hidden.size) return;
@@ -79,12 +80,30 @@ function removeHidden(json, hidden) {
     if (kept.length) mesh.primitives = kept;
     else dead.add(i);
   });
-  for (const node of json.nodes ?? []) {
+  if (!dead.size) return;
+  const deadNodes = new Set();
+  (json.nodes ?? []).forEach((node, i) => {
     if (node.mesh !== undefined && dead.has(node.mesh)) {
+      deadNodes.add(i);
       delete node.mesh;
       delete node.skin;
       delete node.weights;
     }
+  });
+  const v1 = json.extensions?.VRMC_vrm;
+  if (v1) {
+    const ex = v1.expressions ?? {};
+    for (const e of [...Object.values(ex.preset ?? {}), ...Object.values(ex.custom ?? {})]) {
+      if (e?.morphTargetBinds) e.morphTargetBinds = e.morphTargetBinds.filter((b) => !deadNodes.has(b.node));
+    }
+    if (v1.firstPerson?.meshAnnotations) v1.firstPerson.meshAnnotations = v1.firstPerson.meshAnnotations.filter((a) => !deadNodes.has(a.node));
+  }
+  const v0 = json.extensions?.VRM;
+  if (v0) {
+    for (const g of v0.blendShapeMaster?.blendShapeGroups ?? []) {
+      if (g.binds) g.binds = g.binds.filter((b) => !dead.has(b.mesh));
+    }
+    if (v0.firstPerson?.meshAnnotations) v0.firstPerson.meshAnnotations = v0.firstPerson.meshAnnotations.filter((a) => !dead.has(a.mesh));
   }
 }
 

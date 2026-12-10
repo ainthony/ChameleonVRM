@@ -1,3 +1,5 @@
+import { blendChannel } from './studio/paint/blend.ts';
+
 /** The same hue / saturation / lightness recolour as the shaders, for baking into files. Works on linear 0..1 colour. */
 const LUMA = [0.2126, 0.7152, 0.0722];
 

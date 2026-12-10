@@ -12,6 +12,7 @@ export function parseGlb(buffer) {
   for (let o = 12; o + 8 <= view.byteLength; ) {
     const len = view.getUint32(o, true);
     const type = view.getUint32(o + 4, true);
+    if (o + 8 + len > view.byteLength) throw new Error('This file is cut short (it may not have finished downloading).');
     const data = new Uint8Array(buffer, o + 8, len);
     if (type === JSON_CHUNK) json = JSON.parse(new TextDecoder().decode(data));
     else if (type === BIN_CHUNK && !bin.length) bin = data;

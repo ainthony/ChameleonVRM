@@ -72,22 +72,28 @@ export class History {
   }
 
   get canUndo() {
-    return this.index > 0;
+    return this.index > 0 || !!this.timer; // an edit still waiting to be recorded can be undone too
   }
   get canRedo() {
     return this.index >= 0 && this.index < this.stack.length - 1;
   }
 
   undo() {
-    return this.go(this.index - 1);
+    return this.step(-1);
   }
   redo() {
-    return this.go(this.index + 1);
+    return this.step(1);
+  }
+
+  /** Move `delta` steps from where the history is *after* any edit still waiting to be recorded has become a step. */
+  async step(delta) {
+    if (this.busy || this.held) return false;
+    if (this.timer) this.commit();
+    return this.go(this.index + delta);
   }
 
   async go(i) {
     if (this.busy || this.held) return false;
-    if (this.timer) this.commit(); // an edit still waiting to be recorded becomes a step first
     if (i < 0 || i >= this.stack.length || i === this.index) return false;
     this.busy = true;
     this.applying = true;

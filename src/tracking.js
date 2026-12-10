@@ -742,6 +742,7 @@ export function startExpressionCalibration(onDone) {
 const SKIP_KEY = /^(_neutral|eyeBlink|eyeLook)/; // blinking and gaze are tracked on their own
 let reactCapture = null;
 const reactLevel = new Map(); // reaction id -> 0..1, smoothed
+const reactWrote = new Map(); // expression name -> the value a reaction last wrote to it
 let lastReactAt = -1;
 
 /** Average ~1 s of blendshapes, then call back with { blendshape: score } (the strong ones only). */
@@ -785,6 +786,8 @@ function stepReactions(vrm, tracker, fresh) {
   }
   const newData = tracker && tracker.blendAt !== lastReactAt;
   if (newData) lastReactAt = tracker.blendAt;
+  // One smoothed level per reaction, then one write per expression (the strongest reaction on it wins).
+  const want = new Map(); // expression name -> level
   for (const r of list) {
     let target = 0;
     if (fresh && tracker?.blend && r.vec && Object.keys(r.vec).length && !reactCapture) {
@@ -795,7 +798,19 @@ function stepReactions(vrm, tracker, fresh) {
     const cur = reactLevel.get(r.id) ?? 0;
     const next = lerp(cur, target, target > cur ? 0.35 : 0.15);
     reactLevel.set(r.id, next);
-    if (em && r.expr && em.getExpression(r.expr)) em.setValue(r.expr, Math.max(next, em.getValue(r.expr) ?? 0));
+    if (em && r.expr && em.getExpression(r.expr)) want.set(r.expr, Math.max(want.get(r.expr) ?? 0, next));
+  }
+  if (!em) return;
+  // An expression value stays where it was last set. If something else (the automatic emotions, the mouth) moved it
+  // since we wrote it, that value is a floor; if it is still exactly what we wrote, it is ours and may fall again.
+  // Expressions a reaction used to drive (row removed, or pointed elsewhere) are released the same way.
+  for (const name of new Set([...want.keys(), ...reactWrote.keys()])) {
+    const cur = em.getValue(name) ?? 0;
+    const base = reactWrote.has(name) && cur === reactWrote.get(name) ? 0 : cur;
+    const v = Math.max(want.get(name) ?? 0, base);
+    em.setValue(name, v);
+    if (want.has(name)) reactWrote.set(name, em.getValue(name) ?? v);
+    else reactWrote.delete(name);
   }
 }
 

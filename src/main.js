@@ -281,13 +281,15 @@ const endPointer = (e) => {
 };
 canvas.addEventListener('pointerup', endPointer);
 canvas.addEventListener('pointercancel', endPointer);
+let wheelSave = 0;
 canvas.addEventListener(
   'wheel',
   (e) => {
     e.preventDefault();
     view.zoom *= Math.exp(-e.deltaY * 0.0015);
     applyView();
-    persist();
+    clearTimeout(wheelSave);
+    wheelSave = setTimeout(persist, 300);
   },
   { passive: false }
 );
@@ -308,10 +310,10 @@ const props = new PropManager();
 props.afterPose = (p) => textures.refreshProp(p);
 // props are textures too: the Textures panel lists them and every edit and effect applies to them
 props.onChange(() => textures.syncProps(props));
-const objectUrls = [];
-const urlFor = (file) => {
-  const u = URL.createObjectURL(file);
-  objectUrls.push(u);
+/** A download link for a blob, released after the browser has had time to start the download. */
+const downloadUrl = (blob, ms = 60000) => {
+  const u = URL.createObjectURL(blob);
+  setTimeout(() => URL.revokeObjectURL(u), ms);
   return u;
 };
 
@@ -342,14 +344,27 @@ function frameAvatar() {
   camera.lookAt(0, y - 0.04, 0);
 }
 
-/** Put a .vrm on screen. `item` says where it came from (saved / example / temp). */
+/**
+ * Put a .vrm on screen. `item` says where it came from (saved / example / temp).
+ * Resolves 'ok', 'failed', or 'stale' (a newer load took over while this one was downloading; nothing was changed).
+ */
 let showSeq = 0;
 async function showAvatar(file, item) {
   toast('Loading model…', 0);
   const seq = ++showSeq;
   history.hold();
   try {
-    const next = await loadVRM(urlFor(file));
+    const url = URL.createObjectURL(file);
+    let next;
+    try {
+      next = await loadVRM(url);
+    } finally {
+      URL.revokeObjectURL(url); // the model is fully parsed by now
+    }
+    if (seq !== showSeq) {
+      disposeVRM(next); // a newer avatar was picked meanwhile: it owns the stage, this one is dropped
+      return 'stale';
+    }
     if (vrm) {
       avatarRoot.remove(vrm.scene);
       props.release();
@@ -396,11 +411,32 @@ async function showAvatar(file, item) {
         (missing.length ? ` · missing: ${missing.join(', ')}` : ''),
       6000
     );
+    return 'ok';
   } catch (err) {
     console.error(err);
+    if (seq !== showSeq) return 'stale';
     toast(`Couldn't load model: ${err.message}`, 8000);
-    if (seq === showSeq) history.reset();
+    history.reset();
+    return 'failed';
   }
+}
+
+/** VRM 1.0 says it outright; VRM 0.x only has a licence name, and the "no derivatives" ones forbid modified copies. */
+const NO_DERIVATIVES = new Set(['CC_BY_ND', 'CC_BY_NC_ND']);
+const modificationProhibited = (meta) => meta?.modification === 'prohibited' || NO_DERIVATIVES.has(meta?.licenseName);
+
+/** Show `item`; if it can't be loaded the previously shown avatar is still on screen, so it stays the active one. */
+async function activate(item, file) {
+  const prev = active;
+  const prevLast = prefs.lastAvatar;
+  active = item;
+  const result = await showAvatar(file, item);
+  if (result === 'failed' && active === item) {
+    active = prev;
+    prefs.lastAvatar = prevLast;
+    persist();
+  }
+  return result;
 }
 
 // ----------------------------------------------------- avatar library ----
@@ -494,10 +530,9 @@ async function selectAvatar(key) {
     console.error(err);
     return toast(`Couldn't open it: ${err.message}`, 7000);
   }
-  active = item;
   prefs.lastAvatar = key;
   persist();
-  await showAvatar(item.file, item);
+  await activate(item, item.file);
   avatars.render();
   syncAvatarFooter();
 }
@@ -517,9 +552,8 @@ async function onModelPicked(file, bundle = null) {
     item = { key: null, kind: 'temp', file, ...bundle };
     toast('Loaded, but this browser had no room to save it. It will be gone after a reload.', 8000);
   }
-  active = item;
   setPanel('avatars', false);
-  await showAvatar(file, item);
+  await activate(item, file);
   avatars.render();
   syncAvatarFooter();
 }
@@ -607,7 +641,7 @@ async function exportExample() {
     };
     for (const [path, f] of [...files, ...propFiles]) zip[path] = await bytes(f);
     const a = document.createElement('a');
-    a.href = urlFor(makeZip(zip));
+    a.href = downloadUrl(makeZip(zip));
     a.download = `${base}-example.zip`;
     document.body.append(a);
     a.click();
@@ -619,6 +653,7 @@ async function exportExample() {
   }
 }
 
+let exporting = false; // one export at a time
 $('av-export').addEventListener('click', exportExample);
 $('ex-go').addEventListener('click', async () => {
   if (!active || !vrm) return toast('Pick an avatar first.');
@@ -639,12 +674,14 @@ $('ex-go').addEventListener('click', async () => {
       persist();
     }
   }
-  if (vrm.meta?.modification === 'prohibited' && !window.confirm("This avatar's licence says modification is prohibited. Export a modified copy anyway?")) return;
+  if (modificationProhibited(vrm.meta) && !window.confirm("This avatar's licence says modification is prohibited. Export a modified copy anyway?")) return;
+  if (exporting) return;
+  exporting = true;
   const base = active.file.name.replace(/\.[^.]+$/, '');
   try {
     const { blob, notes } = await exportVrm({ file: active.file, vrm, textures, props, options: exportPanel.options(), onStatus: (s) => toast(s, 0) });
     const a = document.createElement('a');
-    a.href = urlFor(blob);
+    a.href = downloadUrl(blob);
     a.download = `${base}-chameleonvrm.vrm`;
     document.body.append(a);
     a.click();
@@ -653,6 +690,8 @@ $('ex-go').addEventListener('click', async () => {
   } catch (err) {
     console.error(err);
     toast(`Couldn't export the VRM: ${err.message}`, 7000);
+  } finally {
+    exporting = false;
   }
 });
 $('av-restore').addEventListener('click', async () => {
@@ -937,7 +976,13 @@ window.addEventListener('keydown', async (e) => {
   const typing = t.isContentEditable || t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && !['range', 'checkbox', 'radio', 'button', 'color', 'file'].includes(t.type) && !t.classList.contains('num'));
   if (typing) return;
   e.preventDefault();
-  const done = await (redo ? history.redo() : history.undo());
+  let done = false;
+  try {
+    done = await (redo ? history.redo() : history.undo());
+  } catch (err) {
+    console.error(err);
+    return toast(`Couldn't ${redo ? 'redo' : 'undo'}: ${err.message}`, 4000);
+  }
   toast(done ? (redo ? 'Redo' : 'Undo') : redo ? 'Nothing to redo' : 'Nothing to undo', 1200);
 });
 
@@ -1383,10 +1428,26 @@ freezeBtn.addEventListener('click', () => {
   toast(animsFrozen ? 'Animations stopped.' : 'Animations running.');
 });
 
+// three.js asks for the next frame only after this callback returns, so an exception here would end rendering for
+// good. Anything that throws (a tracker error, a lost GPU context) is logged, and the next frame runs as usual.
+let lastLoopError = 0;
+const loopFailed = (err) => {
+  const now = performance.now();
+  if (now - lastLoopError > 5000) console.error('[loop]', err);
+  lastLoopError = now;
+};
 renderer.setAnimationLoop(() => {
+  try {
+    frame();
+  } catch (err) {
+    loopFailed(err);
+  }
+});
+function frame() {
   const dt = Math.min(clock.getDelta(), 0.1);
   const now = performance.now();
 
+  try {
   if (animsFrozen) pauseVideos(true);
   else {
     textures.tick(now);
@@ -1443,7 +1504,14 @@ renderer.setAnimationLoop(() => {
       vrm.update(dt); // applies look-at -> expressions, spring bones, etc.
     }
   }
-  paintStudio.frame(); // the painter picks and paints against the pose just applied
+  } catch (err) {
+    loopFailed(err); // tracking or posing failed this frame: still draw the avatar as it is
+  }
+  try {
+    paintStudio.frame(); // the painter picks and paints against the pose just applied
+  } catch (err) {
+    loopFailed(err);
+  }
   renderer.setRenderTarget(null);
   renderer.render(scene, camera);
   if (needThumb && --needThumb === 0) storeThumb();
@@ -1468,7 +1536,7 @@ renderer.setAnimationLoop(() => {
       }
     }
   }
-});
+}
 
 // ----------------------------------------------------------------- boot ----
 bindLangSelect(document.getElementById('lang'));
