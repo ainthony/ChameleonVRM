@@ -354,6 +354,19 @@ export class GpuPainter {
     r.setRenderTarget(null);
   }
 
+  /** Fill a target with one premultiplied colour (a new layer mask is all white). */
+  clearTo(rt: THREE.WebGLRenderTarget, r: number, g: number, b: number, a: number) {
+    const rd = this.renderer;
+    const prev = rd.getClearColor(new THREE.Color());
+    const prevA = rd.getClearAlpha();
+    const prevRT = rd.getRenderTarget();
+    rd.setRenderTarget(rt);
+    rd.setClearColor(new THREE.Color(r, g, b), a);
+    rd.clear(true, false, false);
+    rd.setClearColor(prev, prevA);
+    rd.setRenderTarget(prevRT);
+  }
+
   clear(rt: THREE.WebGLRenderTarget) {
     const r = this.renderer;
     const prev = r.getClearColor(new THREE.Color());

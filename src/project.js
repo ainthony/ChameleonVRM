@@ -26,7 +26,14 @@ export async function buildProject({ data, file, includeModel }) {
       files[path] = await bytes(img);
       names.push(path);
     }
-    paint[key] = { layers: entry.layers, files: names, groups: entry.groups };
+    const maskNames = [];
+    for (const img of entry.masks ?? []) {
+      if (!img) { maskNames.push(null); continue; }
+      const path = `layers/${n++}.png`;
+      files[path] = await bytes(img);
+      maskNames.push(path);
+    }
+    paint[key] = { layers: entry.layers, files: names, maskFiles: maskNames, groups: entry.groups };
   }
   const meta = {
     format: 'cvrmpaint',
@@ -56,6 +63,7 @@ export async function readProject(source) {
     paint[key] = {
       layers: entry.layers,
       groups: entry.groups,
+      masks: (entry.maskFiles ?? []).map((p) => (p && entries.get(p) ? new Blob([entries.get(p)], { type: 'image/png' }) : null)),
       images: entry.files.map((p) => (p && entries.get(p) ? new Blob([entries.get(p)], { type: 'image/png' }) : null)),
     };
   }

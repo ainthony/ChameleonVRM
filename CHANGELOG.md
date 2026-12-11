@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Fixed: exporting a VRM with a blend mode on a texture effect layer failed (missing import).
+- Fixed: hiding every texture of a mesh could export a VRM that does not load (expression binds pointed at the removed mesh).
+- Fixed: undo/redo with an edit still pending, a slow model load replacing a newer one, a failed load leaving the wrong avatar active, two face reactions on one expression fighting, a frame-loop error freezing rendering, and a truncated .vrm giving an unclear error.
+- Node-side regression tests in `tests/node` (see `run.sh`).
+- **Chowder: Follow a bone** (effect layer in Chowder mode, off by default): pins the layer to a bone (the same list as Props, plus “Other bones…” to search every bone in the skeleton) so it moves with the avatar. *Bone*, *Size* (share of the window height), *Left / right*, *Up / down*, *Tilt*, *Turn* and *Roll* sliders (a flat picture in space, so tilt and turn show in perspective; it rolls with the bone but ignores the bone's own tilt and turn). Saved with the look and shared bundles. Still can't be baked into an exported VRM.
+- **Fill tool** (G): click to fill the area of similar colour on the active layer. Options: Tolerance, Grow, *Only touching pixels*, *Sample all layers*. Respects "Keep paint inside the UV island".
+- **Eyedropper** (I) takes the colour you see; a **Recent** swatch row under Colour remembers the last 14 colours.
+- **Layer masks** (◐+ on a paint layer): paint reveals, erase hides, ◐ switches between painting the layer and its mask, ◐× deletes it. Saved with the session and `.cvrmpaint` files.
+- **Compare**: hold the Compare button (or `\`) to see the original texture without your paint.
+- **Undo** is now limited by memory rather than a fixed 5 steps (5 to 60), and **raster redo** works (Ctrl+Y).
 - **Layer groups**: put any layer in a folder from its Group menu (or *New group…*). A folder can be folded (click its name), renamed (double-click), moved, hidden, given an opacity and a blend mode, and dissolved with × (the layers stay). At 100% Normal a folder only organises; otherwise it is drawn on its own and laid over as one picture. Saved with the session and `.cvrmpaint` files.
 - **Clipping layers** (⤵ on a layer): the layer only shows where the layer below it (the nearest one that is not clipped) has paint. Hiding that layer hides the clipped ones.
 - **Alpha lock** (α on a paint layer): strokes only recolour pixels that are already painted; the erase tool does nothing on a locked layer.

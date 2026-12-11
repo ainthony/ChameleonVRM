@@ -306,6 +306,30 @@ function toast(msg, ms = 4000) {
 
 // --------------------------------------------------------------- avatar ----
 const textures = new TextureManager();
+const followQ = new THREE.Quaternion();
+const followQ2 = new THREE.Quaternion();
+/**
+ * A bone's world position, and which way its "up" points now (the way it points at rest is the avatar's own up), for
+ * Chowder layers that follow a bone. The picture only borrows the bone's roll from this, not its tilt or turn.
+ */
+function boneWorld(bone, out, axis) {
+  const h = vrm?.humanoid;
+  const custom = bone.startsWith('n:');
+  const node = custom ? props.bones?.get(bone)?.node : (h?.getNormalizedBoneNode(bone) ?? h?.getRawBoneNode(bone));
+  if (!node) return false;
+  node.getWorldPosition(out);
+  node.getWorldQuaternion(followQ);
+  const rest = custom ? props.rest?.get(node)?.q : vrm.scene.getWorldQuaternion(followQ2);
+  // how far the bone has turned from its rest pose, applied to the avatar's up
+  axis.set(0, 1, 0).applyQuaternion(rest ? followQ.multiply(rest.clone().invert()) : followQ);
+  return true;
+}
+// the Textures panel offers the same bones as the Props panel
+textures.skeletonBones = () => props.bones ?? new Map();
+textures.hasHumanBone = (b) => !!vrm?.humanoid?.getNormalizedBoneNode(b);
+function followBones() {
+  textures.followBones(camera, boneWorld);
+}
 const props = new PropManager();
 props.afterPose = (p) => textures.refreshProp(p);
 // props are textures too: the Textures panel lists them and every edit and effect applies to them
@@ -450,6 +474,7 @@ function snapshot() {
   const saved = { ...view };
   Object.assign(view, DEFAULT_VIEW);
   applyView();
+  followBones();
   renderer.render(scene, camera);
   const side = Math.min(canvas.width, canvas.height);
   const c = document.createElement('canvas');
@@ -1513,6 +1538,7 @@ function frame() {
     loopFailed(err);
   }
   renderer.setRenderTarget(null);
+  followBones();
   renderer.render(scene, camera);
   if (needThumb && --needThumb === 0) storeThumb();
 

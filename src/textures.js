@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { BLEND_MODES, blendIndex } from './studio/paint/blend.ts';
 import { loadMedia } from './media.js';
 import { loadFile, saveFile, removeFile } from './storage.js';
-import { whiteTexture, MAX_LAYERS } from './flatMaterial.js';
+import { whiteTexture, MAX_LAYERS, followCam } from './flatMaterial.js';
 
 /**
  * Everything the texture panel can do to a model.
@@ -54,8 +54,25 @@ export function colorizeColor(c, t) {
   c.lerpColors(src, c, t.amount);
 }
 
+const F = { axis: new THREE.Vector3(), fwd: new THREE.Vector3(), right: new THREE.Vector3(), up: new THREE.Vector3(), r: new THREE.Vector3(), u: new THREE.Vector3(), p: new THREE.Vector3(), q: new THREE.Quaternion(), q2: new THREE.Quaternion(), q3: new THREE.Quaternion() };
 const validBlend = (id) => (BLEND_MODES.some((m) => m[0] === id) ? id : 'normal');
-export const newLayer = (id) => ({ id, on: false, mode: 'screen', blend: 'normal', opacity: 1, speed: 1, layer: null, mask: null });
+/** A Chowder layer that follows a bone: off by default. size is a share of the window height; x / y shift it by a share of its size. */
+export const newFollow = () => ({ on: false, bone: 'head', size: 0.4, x: 0, y: 0, rx: 0, ry: 0, rz: 0 });
+export const cleanFollow = (f) => {
+  const d = newFollow();
+  if (!f || typeof f !== 'object') return d;
+  return {
+    on: f.on === true,
+    bone: typeof f.bone === 'string' && f.bone && f.bone.length < 200 ? f.bone : d.bone, // a humanoid bone name, or n:<name> for any other bone of the skeleton
+    size: num(f.size, 0.05, 1.5, d.size),
+    x: num(f.x, -1, 1, 0),
+    y: num(f.y, -1, 1, 0),
+    rx: num(f.rx, -180, 180, 0),
+    ry: num(f.ry, -180, 180, 0),
+    rz: num(f.rz, -180, 180, 0),
+  };
+};
+export const newLayer = (id) => ({ id, on: false, mode: 'screen', blend: 'normal', opacity: 1, speed: 1, follow: newFollow(), layer: null, mask: null });
 /** Storage name of a file slot. Layer 0 keeps the original names ('layer', 'mask') so older saves still load. */
 const slotName = (layer, kind) => (kind === 'replace' ? 'replace' : layer.id === 0 ? kind : `${kind}${layer.id}`);
 const disposeLayer = (l) => {
@@ -230,7 +247,7 @@ export class TextureManager {
     try {
       const state = {};
       for (const g of this.groups) {
-        const custom = g.layers.length > 1 || g.layers[0].id !== 0 || g.layers.some((l) => l.on || l.mode !== 'screen' || (l.blend ?? 'normal') !== 'normal' || l.opacity !== 1 || l.speed !== 1);
+        const custom = g.layers.length > 1 || g.layers[0].id !== 0 || g.layers.some((l) => l.on || l.mode !== 'screen' || (l.blend ?? 'normal') !== 'normal' || l.opacity !== 1 || l.speed !== 1 || l.follow?.on);
         if (g.hidden || g.paintVisible === false || g.opacity !== 1 || g.replaceOpacity !== 1 || g.replaceSpeed !== 1 || hslActive(g.hsl) || tintActive(g.tint) || custom) {
           state[g.key] = {
             hidden: g.hidden,
@@ -241,7 +258,7 @@ export class TextureManager {
             tint: { ...g.tint },
             replaceSpeed: g.replaceSpeed,
             nextId: g.nextId,
-            layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, blend: l.blend, opacity: l.opacity, speed: l.speed })),
+            layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, blend: l.blend, opacity: l.opacity, speed: l.speed, follow: { ...l.follow } })),
           };
         }
       }
@@ -266,7 +283,7 @@ export class TextureManager {
       replaceSpeed: g.replaceSpeed,
       nextId: g.nextId,
       replace: g.replace?.file ?? null,
-      layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, blend: l.blend, opacity: l.opacity, speed: l.speed, layer: l.layer?.file ?? null, mask: l.mask?.file ?? null })),
+      layers: g.layers.map((l) => ({ id: l.id, on: l.on, mode: l.mode, blend: l.blend, opacity: l.opacity, speed: l.speed, follow: { ...l.follow }, layer: l.layer?.file ?? null, mask: l.mask?.file ?? null })),
     }));
   }
 
@@ -301,7 +318,7 @@ export class TextureManager {
       const old = g.layers;
       const next = s.layers.map((ls) => {
         const l = old.find((x) => x.id === ls.id) ?? newLayer(ls.id);
-        Object.assign(l, { on: ls.on, mode: ls.mode, blend: validBlend(ls.blend), opacity: ls.opacity, speed: ls.speed });
+        Object.assign(l, { on: ls.on, mode: ls.mode, blend: validBlend(ls.blend), opacity: ls.opacity, speed: ls.speed, follow: cleanFollow(ls.follow) });
         return l;
       });
       for (const l of old) {
@@ -359,6 +376,7 @@ export class TextureManager {
           blend: validBlend(l.blend),
           opacity: unit(l.opacity),
           speed: num(l.speed, 0, 4, 1),
+          follow: cleanFollow(l.follow),
         }));
         g.nextId = Math.max(Number.isInteger(s.nextId) ? s.nextId : 0, ...g.layers.map((l) => l.id + 1));
       } else if (g.prop) {
@@ -445,6 +463,7 @@ export class TextureManager {
         const l = on[i];
         fx[`uOn${i}`].value = l ? 1 : 0;
         fx[`uMode${i}`].value = l?.mode === 'screen' ? 1 : 0;
+        fx[`uFolB${i}`].value.w = l && l.mode === 'screen' && l.follow?.on ? 1 : 0; // the place is set every frame by followBones
         fx[`uLayer${i}`].value = l?.layer.texture ?? whiteTexture();
         fx[`uMask${i}`].value = l?.maskLive ?? l?.mask?.texture ?? whiteTexture();
         fx[`uHasMask${i}`].value = l?.maskLive || l?.mask ? 1 : 0;
@@ -540,6 +559,69 @@ export class TextureManager {
     this.apply(g);
     this.save();
     this.emit();
+  }
+
+  /** Chowder layer follows a bone: patch is any of { on, bone, size, x, y }. */
+  setFollow(g, patch, commit = true, layer = g.layers[0]) {
+    layer.follow = cleanFollow({ ...layer.follow, ...patch });
+    this.apply(g);
+    if (commit) {
+      this.save();
+      this.emit();
+    }
+  }
+
+  /**
+   * Call once per frame after the pose is final, before drawing. `boneWorld(bone, out, axis)` fills `out` with the bone's world
+   * position and `axis` with where its up points, and returns true, or returns false when the avatar has no such bone. Each following layer is a flat picture
+   * facing the camera at the bone (Size is a share of the window height there); Tilt, Turn and Roll turn it from there.
+   */
+  followBones(camera, boneWorld) {
+    let any = false;
+    for (const g of this.groups) {
+      if (g.layers.some((l) => l.on && l.layer && l.mode === 'screen' && l.follow?.on)) { any = true; break; }
+    }
+    if (!any) return;
+    camera.updateMatrixWorld();
+    followCam.invVP.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).invert();
+    camera.getWorldPosition(followCam.pos.value);
+    camera.getWorldDirection(F.fwd);
+    F.right.setFromMatrixColumn(camera.matrixWorld, 0).normalize();
+    F.up.setFromMatrixColumn(camera.matrixWorld, 1).normalize();
+    const halfTan = Math.tan((camera.fov * Math.PI) / 360) / (camera.zoom || 1);
+    for (const g of this.groups) {
+      const on = g.layers.filter((l) => l.on && l.layer).slice(0, MAX_LAYERS);
+      for (const m of g.materials) {
+        const fx = m.userData.fx;
+        if (!fx) continue;
+        on.forEach((l, i) => {
+          if (l.mode !== 'screen' || !l.follow?.on) return;
+          const f = l.follow;
+          const A = fx[`uFolA${i}`].value;
+          const B = fx[`uFolB${i}`].value;
+          const C = fx[`uFolC${i}`].value;
+          if (!boneWorld(f.bone, F.p, F.axis)) { B.w = 0; return; }
+          const depth = F.p.clone().sub(followCam.pos.value).dot(F.fwd);
+          if (depth <= 0.01) { B.w = 0; return; }
+          const size = Math.max(0.001, f.size * 2 * depth * halfTan);
+          const rad = Math.PI / 180;
+          // the bone's roll as seen from the camera (how far its up has leaned on screen); its tilt and turn are ignored
+          const ax = F.axis.dot(F.right);
+          const ay = F.axis.dot(F.up);
+          const follow = ax * ax + ay * ay > 1e-4 ? Math.atan2(ax, ay) : 0;
+          // tilt about the camera's right axis, turn about its up axis, roll about the line of sight
+          F.q.setFromAxisAngle(F.fwd, follow - f.rz * rad)
+            .multiply(F.q2.setFromAxisAngle(F.up, f.ry * rad))
+            .multiply(F.q3.setFromAxisAngle(F.right, f.rx * rad));
+          F.r.copy(F.right).applyQuaternion(F.q);
+          F.u.copy(F.up).applyQuaternion(F.q);
+          F.p.addScaledVector(F.right, f.x * size).addScaledVector(F.up, f.y * size);
+          A.set(F.p.x, F.p.y, F.p.z, size);
+          B.set(F.r.x, F.r.y, F.r.z, 1);
+          C.copy(F.u);
+        });
+      }
+    }
   }
 
   setBlend(g, blend, layer = g.layers[0]) {
@@ -753,6 +835,7 @@ export class TextureManager {
         if (spec.blend) l.blend = validBlend(spec.blend);
         if (typeof spec.opacity === 'number') l.opacity = unit(spec.opacity);
         if (typeof spec.speed === 'number') l.speed = num(spec.speed, 0, 4, 1);
+        if (spec.follow) l.follow = cleanFollow(spec.follow);
         if (spec.layer && !(await load(g, 'layer', spec.layer, l))) return;
         if (spec.mask && !(await load(g, 'mask', spec.mask, l))) return;
         if (typeof spec.on === 'boolean') l.on = spec.on && !!l.layer;
@@ -799,6 +882,7 @@ export class TextureManager {
         if (l.blend && l.blend !== 'normal') spec.blend = l.blend;
         if (l.opacity !== 1) spec.opacity = r2(l.opacity);
         if (l.speed !== 1) spec.speed = r2(l.speed);
+        if (l.follow?.on) spec.follow = { on: true, bone: l.follow.bone, size: r2(l.follow.size), x: r2(l.follow.x), y: r2(l.follow.y), rx: Math.round(l.follow.rx), ry: Math.round(l.follow.ry), rz: Math.round(l.follow.rz) };
         if (l.mask) spec.mask = await grab(g, slotName(l, 'mask'));
         if (spec.layer) layers.push(spec);
       }

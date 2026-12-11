@@ -12,9 +12,12 @@ import builtinBrushes from './assets/brushes/Deevad_25.01.bundle?url';
 import { v2 } from './vector/geom';
 
 /** Every tool in the toolbar: vector tools edit paths, brush and erase paint pixels. */
-type AppTool = Tool | 'brush' | 'erase' | 'move';
-const RASTER_TOOLS: AppTool[] = ['brush', 'erase'];
-const RASTER_HINTS: Record<'brush' | 'erase', string> = {
+type AppTool = Tool | 'brush' | 'erase' | 'move' | 'fill' | 'pick';
+const RASTER_TOOLS: AppTool[] = ['brush', 'erase', 'fill', 'pick'];
+const POINT_TOOLS: AppTool[] = ['fill', 'pick'];
+const RASTER_HINTS: Record<'brush' | 'erase' | 'fill' | 'pick', string> = {
+  fill: 'Click to fill the area of similar colour on the active layer (Tolerance and Grow are in the brush settings).',
+  pick: 'Click to take the colour you see on the model or UV panel.',
   brush: 'Drag on the model or on the UV panel to paint. Alt + drag turns the avatar, scroll zooms.',
   erase: 'Drag on the model or on the UV panel to erase the active paint layer. Alt + drag turns the avatar.',
 };
@@ -118,6 +121,12 @@ studio.onSurface = (kind, hit: SurfaceHit | null, e) => {
     if (RASTER_TOOLS.includes(tool)) studio.paintGap(e.pointerId);
     return;
   }
+  if (POINT_TOOLS.includes(tool)) {
+    if (!hit || kind !== 'down') return;
+    if (hit.materialId !== board.materialId) selectMaterial(hit.materialId);
+    else pointTool(board.materialId, hit.u, hit.v);
+    return;
+  }
   if (RASTER_TOOLS.includes(tool)) {
     if (!hit) {
       if (kind === 'up') studio.paintUp(e.pointerId);
@@ -205,6 +214,7 @@ board.onRaster = (kind, uv, e) => {
   const id = board.materialId;
   if (!id) return;
   if (tool === 'move') { moveDragInput(kind, uv); return; }
+  if (POINT_TOOLS.includes(tool)) { if (kind === 'down') pointTool(id, uv.x, uv.y); return; }
   if (kind === 'down') studio.paintDown(id, uv.x, uv.y, pressure(e), e.pointerId);
   else if (kind === 'move') studio.paintMove(id, uv.x, uv.y, pressure(e), e.pointerId);
   else studio.paintUp(e.pointerId);
@@ -253,17 +263,17 @@ function setTool(t: AppTool) {
   // the move tool uses the raster input path (so it does not paint) but drags the active layer
   const raster = RASTER_TOOLS.includes(t) || t === 'move';
   board.rasterMode = raster;
-  if (RASTER_TOOLS.includes(t)) studio.setMode(t === 'erase' ? 'erase' : 'brush');
+  if (RASTER_TOOLS.includes(t) && !POINT_TOOLS.includes(t)) studio.setMode(t === 'erase' ? 'erase' : 'brush');
   else if (!raster) board.setTool(t as Tool);
   $('toolHint').textContent = t === 'move'
     ? 'Drag to move the active paint layer (a pasted or uploaded image) across the texture.'
-    : raster ? RASTER_HINTS[t as 'brush' | 'erase'] : TOOL_HINTS[t as Tool];
+    : raster ? RASTER_HINTS[t as 'brush' | 'erase' | 'fill' | 'pick'] : TOOL_HINTS[t as Tool];
   viewEl.style.cursor = t === 'move' ? 'move' : raster ? 'crosshair' : 'default';
   refresh();
 }
 
 function renderTools() {
-  const all: AppTool[] = ['select', 'direct', 'pen', 'rect', 'ellipse', 'brush', 'erase', 'move'];
+  const all: AppTool[] = ['select', 'direct', 'pen', 'rect', 'ellipse', 'brush', 'erase', 'fill', 'pick', 'move'];
   for (const t of all) $(`t-${t}`).classList.toggle('on', tool === t);
 }
 
@@ -350,6 +360,20 @@ function layerRow(t: PaintTarget, layer: Layer, index: number, count: number) {
   };
   btns.append(toggle('⤵', 'Clip to the layer below: only shows where that layer has paint', !!layer.clip, (v) => (layer.clip = v)));
   if (!isVector) btns.append(toggle('α', 'Alpha lock: paint only recolours pixels that are already painted', !!layer.lockAlpha, (v) => (layer.lockAlpha = v)));
+  if (!isVector && !layer.mask) {
+    const add = Object.assign(document.createElement('button'), { textContent: '◐+', title: 'Add a layer mask: paint to reveal, erase to hide' });
+    add.onclick = () => { studio.addMask(board.materialId!, layer.id); refresh(); };
+    btns.append(add);
+  }
+  if (!isVector && layer.mask) {
+    const editing = t.isEditingMask(layer.id);
+    const em = Object.assign(document.createElement('button'), { textContent: '◐', title: editing ? 'Painting the mask (click to paint the layer)' : 'Paint the layer mask instead of the layer', className: 'tg' + (editing ? ' on' : '') });
+    em.onclick = () => { studio.editMask(board.materialId!, layer.id, !editing); refresh(); };
+    const rm = Object.assign(document.createElement('button'), { textContent: '◐×', title: 'Delete the layer mask' });
+    rm.onclick = () => { studio.removeMask(board.materialId!, layer.id); refresh(); };
+    btns.append(em, rm);
+    if (editing) row.classList.add('editing-mask');
+  }
   const del = Object.assign(document.createElement('button'), { textContent: '×', title: 'Delete layer' });
   del.onclick = () => {
     if (isVector && layer.docLayerId !== undefined) board.removeLayer(layer.docLayerId);
@@ -678,13 +702,14 @@ function refresh() {
   studio.occludedDrag = !RASTER_TOOLS.includes(tool);
     studio.showHandles(board.materialId, board.selection, !RASTER_TOOLS.includes(tool), board.penAnchors(), board.penHover());
     $('undo').toggleAttribute('disabled', !studio.canUndo());
+    $('fillOpts').hidden = tool !== 'fill';
     scheduleSave();
   });
 }
 
 // ---- wiring ------------------------------------------------------------------------
 
-for (const t of ['select', 'direct', 'pen', 'rect', 'ellipse', 'brush', 'erase', 'move'] as AppTool[]) {
+for (const t of ['select', 'direct', 'pen', 'rect', 'ellipse', 'brush', 'erase', 'fill', 'pick', 'move'] as AppTool[]) {
   $(`t-${t}`).onclick = () => setTool(t);
 }
 
@@ -693,7 +718,7 @@ $('undo').onclick = () => {
   refresh();
 };
 $('redo').onclick = () => {
-  if (board.materialId && studio.redoVector(board.materialId)) say('Redone.');
+  if (studio.redo() || (board.materialId && studio.redoVector(board.materialId))) say('Redone.');
   else say('Nothing to redo.');
   refresh();
 };
@@ -710,12 +735,17 @@ window.addEventListener('keydown', (e) => {
     refresh();
   } else if (mod && (key === 'y' || (key === 'z' && e.shiftKey))) {
     e.preventDefault();
-    if (board.materialId && studio.redoVector(board.materialId)) say('Redone.');
+    if (studio.redo() || (board.materialId && studio.redoVector(board.materialId))) say('Redone.');
     refresh();
-  } else if (!mod && key === 'b') setTool('brush');
+  } else if (!mod && key === 'g') setTool('fill');
+  else if (!mod && key === 'i') setTool('pick');
+  else if (!mod && key === '\\' && !e.repeat) compareOn();
+  else if (!mod && key === 'b') setTool('brush');
   else if (!mod && key === 'e') setTool('erase');
   else if (!mod && key === 'm') setTool('move');
 });
+
+window.addEventListener('keyup', (e) => { if (e.key === '\\') compareOff(); });
 
 $('guide').onclick = () => {
   board.showGuide = !board.showGuide;
@@ -1092,6 +1122,69 @@ function startMask(layerId: string) {
   say('Drawing a mask: paint black to hide the effect, white to show it.');
   refresh();
 }
+
+// ---- fill, eyedropper, swatches -------------------------------------------------------
+
+const SWATCH_KEY = 'cvrm.swatches';
+let swatches: string[] = [];
+try { swatches = (JSON.parse(localStorage.getItem(SWATCH_KEY) ?? '[]') as string[]).filter((c) => /^#[0-9a-f]{6}$/i.test(c)).slice(0, 14); } catch { /* storage may be blocked */ }
+
+function renderSwatches() {
+  const box = $('swatches');
+  box.replaceChildren();
+  for (const c of swatches) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'swatch';
+    b.style.background = c;
+    b.title = c;
+    b.onclick = () => setBrushColor(c);
+    box.append(b);
+  }
+}
+
+function rememberColor(hex: string) {
+  hex = hex.toLowerCase();
+  swatches = [hex, ...swatches.filter((c) => c !== hex)].slice(0, 14);
+  try { localStorage.setItem(SWATCH_KEY, JSON.stringify(swatches)); } catch { /* ignore */ }
+  renderSwatches();
+}
+
+/** A click with the fill or eyedropper tool. */
+function pointTool(id: string, u: number, v: number) {
+  if (tool === 'pick') {
+    const hex = studio.pickAt(id, u, v);
+    if (!hex) { say('Nothing painted there.'); return; }
+    setBrushColor(hex);
+    rememberColor(hex);
+    say(`Picked ${hex}.`);
+  } else {
+    rememberColor($<HTMLInputElement>('color').value);
+    if (!studio.fillAt(id, u, v)) say('Nothing to fill there.');
+  }
+  refresh();
+}
+
+function syncFillOptions() {
+  const o = studio.fillOptions;
+  o.tolerance = Number($<HTMLInputElement>('fillTol').value) / 100;
+  o.grow = Number($<HTMLInputElement>('fillGrow').value);
+  o.contiguous = $<HTMLInputElement>('fillContig').checked;
+  o.allLayers = $<HTMLInputElement>('fillAll').checked;
+  $('fillTolOut').textContent = `${$<HTMLInputElement>('fillTol').value}%`;
+  $('fillGrowOut').textContent = `${o.grow}px`;
+}
+for (const id of ['fillTol', 'fillGrow', 'fillContig', 'fillAll']) $(id).addEventListener('input', syncFillOptions);
+syncFillOptions();
+renderSwatches();
+$('color').addEventListener('change', () => rememberColor($<HTMLInputElement>('color').value));
+
+// hold to compare with the original texture
+const compareOn = () => studio.setCompare(true);
+const compareOff = () => studio.setCompare(false);
+$('compare').addEventListener('pointerdown', compareOn);
+for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) $('compare').addEventListener(ev, compareOff);
+window.addEventListener('blur', compareOff);
 
 function setBrushColor(hex: string) {
   const el = $<HTMLInputElement>('color');

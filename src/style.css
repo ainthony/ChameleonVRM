@@ -322,3 +322,8 @@ button.paint-cta:disabled { filter: grayscale(.8) brightness(.8); box-shadow: no
 .react-row { display: grid; grid-template-columns: 1fr auto auto; gap: 6px; align-items: center; margin: 6px 0; }
 .react-row input[type=range], .react-row meter { grid-column: 1 / -1; width: 100%; }
 .react-row meter { height: 6px; }
+
+/* Chowder: follow a bone (same look as the Props sliders) */
+.follow { display: grid; gap: 6px; min-width: 0; }
+.follow .fr select { flex: 1; min-width: 0; max-width: 100%; }
+.follow .pr-picker { min-width: 0; }

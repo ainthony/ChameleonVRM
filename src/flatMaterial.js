@@ -63,6 +63,8 @@ export function makePropMaterial(texture, { color = 0xffffff, side = THREE.Doubl
 
 // Shared so a resize only has to touch one object.
 export const screenSize = new THREE.Vector2(1, 1);
+/** The camera, for Chowder layers that follow a bone (see TextureManager.followBones): world ray of each pixel. */
+export const followCam = { invVP: { value: new THREE.Matrix4() }, pos: { value: new THREE.Vector3() } };
 
 let white = null;
 /** 1x1 white texture: stands in for "no layer/mask", and gives colour-only materials a map (UVs) to use. */
@@ -90,6 +92,8 @@ function makeFlat(original) {
 
   const fx = {
     uRes: { value: screenSize },
+    uInvVP: followCam.invVP,
+    uCamPos: followCam.pos,
     uBaseAlpha: { value: 1 }, // opacity of a replacement texture
     uHsl: { value: new THREE.Vector3(0, 1, 0) }, // per-texture recolour: hue (radians), saturation x, lightness +/-
     uTint: { value: new THREE.Vector3(0, 0, 0) }, // colorize: hue 0..1, saturation 0..1, amount (0 = off)
@@ -102,6 +106,10 @@ function makeFlat(original) {
     fx[`uMask${i}`] = { value: whiteTexture() };
     fx[`uOn${i}`] = { value: 0 };
     fx[`uMode${i}`] = { value: 0 }; // 0 = UV, 1 = screen
+    // screen mode following a bone: a flat picture in space. A = centre xyz + size, B = right axis xyz + on, C = up axis
+    fx[`uFolA${i}`] = { value: new THREE.Vector4(0, 0, 0, 1) };
+    fx[`uFolB${i}`] = { value: new THREE.Vector4(1, 0, 0, 0) };
+    fx[`uFolC${i}`] = { value: new THREE.Vector3(0, 1, 0) };
     fx[`uHasMask${i}`] = { value: 0 };
     fx[`uAlpha${i}`] = { value: 1 };
     fx[`uBlend${i}`] = { value: 0 }; // blend mode index (see studio/paint/blend.ts), 0 = normal
@@ -118,9 +126,9 @@ function makeFlat(original) {
       Object.assign(shader.uniforms, fx);
       const range = [...Array(MAX_LAYERS).keys()];
       const decls = range
-        .map((i) => `uniform sampler2D uLayer${i}; uniform sampler2D uMask${i}; uniform float uOn${i}; uniform float uMode${i}; uniform float uHasMask${i}; uniform float uAlpha${i}; uniform float uBlend${i};`)
+        .map((i) => `uniform sampler2D uLayer${i}; uniform sampler2D uMask${i}; uniform float uOn${i}; uniform float uMode${i}; uniform vec4 uFolA${i}; uniform vec4 uFolB${i}; uniform vec3 uFolC${i}; uniform float uHasMask${i}; uniform float uAlpha${i}; uniform float uBlend${i};`)
         .join('\n');
-      common += `\n${BLEND_GLSL}\nuniform vec2 uRes;\nuniform float uBaseAlpha;\nuniform vec3 uHsl;\nuniform vec3 uTint;
+      common += `\n${BLEND_GLSL}\nuniform vec2 uRes;\nuniform mat4 uInvVP;\nuniform vec3 uCamPos;\nuniform float uBaseAlpha;\nuniform vec3 uHsl;\nuniform vec3 uTint;
 uniform sampler2D uPaint;
 uniform float uPaintOn;
 uniform float uPaintPremul;
@@ -148,7 +156,25 @@ vec3 recolor( vec3 c ) {
           (i) => `
          if ( uOn${i} > 0.5 ) {
            vec2 uv${i} = uMode${i} > 0.5 ? screenUv : vMapUv;
+           float inside${i} = 1.0;
+           if ( uMode${i} > 0.5 && uFolB${i}.w > 0.5 ) {
+             // anchored to a bone: a flat picture in space, seen along this pixel's ray (so tilt and turn show in perspective)
+             vec4 far${i} = uInvVP * vec4( screenUv.x * 2.0 - 1.0, 1.0 - screenUv.y * 2.0, 1.0, 1.0 );
+             vec3 dir${i} = normalize( far${i}.xyz / far${i}.w - uCamPos );
+             vec3 n${i} = cross( uFolB${i}.xyz, uFolC${i} );
+             float dn${i} = dot( dir${i}, n${i} );
+             inside${i} = 0.0;
+             if ( abs( dn${i} ) > 1e-4 ) {
+               float t${i} = dot( uFolA${i}.xyz - uCamPos, n${i} ) / dn${i};
+               if ( t${i} > 0.0 ) {
+                 vec3 q${i} = uCamPos + dir${i} * t${i} - uFolA${i}.xyz;
+                 uv${i} = vec2( dot( q${i}, uFolB${i}.xyz ), - dot( q${i}, uFolC${i} ) ) / uFolA${i}.w + 0.5;
+                 inside${i} = ( uv${i}.x >= 0.0 && uv${i}.x <= 1.0 && uv${i}.y >= 0.0 && uv${i}.y <= 1.0 ) ? 1.0 : 0.0;
+               }
+             }
+           }
            vec4 layer${i} = texture2D( uLayer${i}, uv${i} );
+           layer${i}.a *= inside${i};
            float k${i} = uHasMask${i} > 0.5
              ? clamp( dot( texture2D( uMask${i}, vMapUv ).rgb, vec3( 0.2126, 0.7152, 0.0722 ) ), 0.0, 1.0 )
              : 1.0;
@@ -173,7 +199,7 @@ vec3 recolor( vec3 c ) {
     }
     shader.fragmentShader = frag.replace('#include <common>', `#include <common>\n${common}`);
   };
-  m.customProgramCacheKey = () => (m.map ? 'flat-fx-v10-blend' : 'flat-plain-v2');
+  m.customProgramCacheKey = () => (m.map ? 'flat-fx-v12-follow3d' : 'flat-plain-v2');
   return m;
 }
 

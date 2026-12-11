@@ -252,7 +252,7 @@ function setLines(obj: LineSegments2, surf: UvSurface, polylines: { pts: { u: nu
 const ISLAND_SIZE = 1024;
 
 /** What a saved texture's paint holds: its layers (metadata + one PNG each), and the folders. */
-export type PaintEntry = { layers: LayerMeta[]; images: (Blob | null)[]; groups?: LayerGroup[] };
+export type PaintEntry = { layers: LayerMeta[]; images: (Blob | null)[]; groups?: LayerGroup[]; masks?: (Blob | null)[] };
 
 export class Studio {
   readonly renderer: THREE.WebGLRenderer;
@@ -518,6 +518,14 @@ export class Studio {
   private listeners: Array<() => void> = [];
   private vectorPending = new Set<string>();
   private edits: Edit[] = [];
+  /** Undone edits waiting to be redone; a new edit forgets them. */
+  private redone: Edit[] = [];
+
+  private pushEdit(e: Edit) {
+    this.edits.push(e);
+    this.redone.length = 0;
+  }
+
   private home: { pos: THREE.Vector3; target: THREE.Vector3 } | null = null;
 
   constructor(canvas: HTMLCanvasElement, host?: HostConfig) {
@@ -1151,7 +1159,7 @@ export class Studio {
     st.target.endStroke();
     this.stroke = null;
     this.markBackdrop();
-    this.edits.push({ kind: 'raster', materialId: st.materialId });
+    this.pushEdit({ kind: 'raster', materialId: st.materialId });
     this.changed();
   }
 
@@ -1198,8 +1206,15 @@ export class Studio {
     for (const [id, t] of this.targets) {
       const meta: LayerMeta[] = [];
       const images: (Blob | null)[] = [];
+      const masks: (Blob | null)[] = [];
       for (const l of t.layers) {
-        meta.push({ kind: l.kind, name: l.name, visible: l.visible, opacity: l.opacity, blend: l.blend ?? 'normal', clip: l.clip || undefined, lock: l.lockAlpha || undefined, group: l.groupId, docLayerId: l.docLayerId });
+        const mpx = t.readMask(l);
+        if (mpx) {
+          const mc = new OffscreenCanvas(t.width, t.height);
+          mc.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(mpx.buffer as ArrayBuffer), t.width, t.height), 0, 0);
+          masks.push(await mc.convertToBlob({ type: 'image/png' }));
+        } else masks.push(null);
+        meta.push({ kind: l.kind, name: l.name, visible: l.visible, opacity: l.opacity, blend: l.blend ?? 'normal', clip: l.clip || undefined, lock: l.lockAlpha || undefined, mask: mpx ? true : undefined, group: l.groupId, docLayerId: l.docLayerId });
         if (l.kind !== 'paint') {
           images.push(null);
           continue;
@@ -1209,7 +1224,7 @@ export class Studio {
         canvas.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(px.buffer as ArrayBuffer), t.width, t.height), 0, 0);
         images.push(await canvas.convertToBlob({ type: 'image/png' }));
       }
-      out[this.nameOf(id)] = { layers: meta, images, groups: t.groups.map((g) => ({ ...g })) };
+      out[this.nameOf(id)] = { layers: meta, images, masks, groups: t.groups.map((g) => ({ ...g })) };
     }
     return out;
   }
@@ -1222,7 +1237,8 @@ export class Studio {
       const t = id ? this.ensureTarget(id) : null;
       if (!t) continue;
       const images = await Promise.all(entry.images.map((b) => (b ? createImageBitmap(b, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }) : Promise.resolve(null))));
-      t.restoreLayers(entry.layers, images, entry.groups ?? []);
+      const masks = await Promise.all((entry.masks ?? []).map((b) => (b ? createImageBitmap(b, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }) : Promise.resolve(null))));
+      t.restoreLayers(entry.layers, images, entry.groups ?? [], masks);
     }
     this.changed();
   }
@@ -1287,7 +1303,7 @@ export class Studio {
   /** Commit an edit as one undo step. */
   commitVector(materialId: string, doc: VectorDoc) {
     this.vectorHistory(materialId).commit(doc);
-    this.edits.push({ kind: 'vector', materialId });
+    this.pushEdit({ kind: 'vector', materialId });
     this.scheduleVectorRender(materialId);
     this.markBackdrop();
       this.changed();
@@ -1307,7 +1323,7 @@ export class Studio {
     const h = this.vectorHistory(materialId);
     h.replaceLive(base);
     h.commit(final);
-    this.edits.push({ kind: 'vector', materialId });
+    this.pushEdit({ kind: 'vector', materialId });
     this.scheduleVectorRender(materialId);
     this.markBackdrop();
       this.changed();
@@ -1342,12 +1358,100 @@ export class Studio {
       const e = this.edits.pop()!;
       const ok = e.kind === 'raster' ? (this.targets.get(e.materialId)?.undo() ?? false) : this.undoVector(e.materialId);
       if (ok) {
+        this.redone.push(e);
         this.markBackdrop();
-      this.changed();
+        this.changed();
         return true;
       }
     }
     return false;
+  }
+
+  /** Whether a redo is available. */
+  canRedo(): boolean {
+    return this.redone.length > 0;
+  }
+
+  /** Redo the most recently undone edit of either kind. */
+  redo(): boolean {
+    while (this.redone.length) {
+      const e = this.redone.pop()!;
+      if (e.kind === 'vector') {
+        if (this.redoVector(e.materialId)) return true;
+        continue;
+      }
+      if (this.targets.get(e.materialId)?.redo()) {
+        this.edits.push(e);
+        this.markBackdrop();
+        this.changed();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** How many raster steps the texture can still undo and redo. */
+  historyDepth(materialId: string): { undo: number; redo: number } {
+    const t = this.targets.get(materialId);
+    return { undo: t?.undoDepth ?? 0, redo: t?.redoDepth ?? 0 };
+  }
+
+  /** Options for the paint bucket, kept here so the panel and the tool agree. */
+  fillOptions = { tolerance: 0.15, contiguous: true, allLayers: false, grow: 1 };
+
+  /** Paint bucket at a UV point with the current brush colour. */
+  fillAt(materialId: string, u: number, v: number): boolean {
+    const t = this.ensureTarget(materialId);
+    if (!t) return false;
+    const ok = t.fill(u, v, this.currentBrush(false), this.fillOptions);
+    if (ok) {
+      this.markBackdrop();
+      this.pushEdit({ kind: 'raster', materialId });
+      this.changed();
+    }
+    return ok;
+  }
+
+  /** The colour showing at a UV point, as #rrggbb, or null where nothing is there. */
+  pickAt(materialId: string, u: number, v: number): string | null {
+    const t = this.ensureTarget(materialId);
+    if (!t) return null;
+    const c = t.sampleVisible(u, v);
+    if (c.a < 8) return null;
+    const h = (n: number) => n.toString(16).padStart(2, '0');
+    return `#${h(c.r)}${h(c.g)}${h(c.b)}`;
+  }
+
+  /** Hold-to-compare: show the original texture without any paint. */
+  setCompare(on: boolean) {
+    for (const t of this.targets.values()) {
+      if (t.compare === on) continue;
+      t.compare = on;
+      t.dirty = true;
+    }
+    this.markBackdrop();
+    this.changed();
+  }
+
+  addMask(materialId: string, layerId: number): boolean {
+    const ok = this.targets.get(materialId)?.addMask(layerId) ?? false;
+    if (ok) this.changed();
+    return ok;
+  }
+
+  removeMask(materialId: string, layerId: number) {
+    this.targets.get(materialId)?.removeMask(layerId);
+    this.markBackdrop();
+    this.changed();
+  }
+
+  /** Switch between painting the layer and painting its mask. */
+  editMask(materialId: string, layerId: number, on: boolean) {
+    const t = this.targets.get(materialId);
+    if (!t) return;
+    t.editingMask = on && !!t.layers.find((l) => l.id === layerId)?.mask;
+    t.activeLayerId = layerId;
+    this.changed();
   }
 
   /** Render the document into the material's vector layers. Retried in update() if a raster stroke is active. */

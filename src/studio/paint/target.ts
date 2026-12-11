@@ -19,6 +19,7 @@ export type LayerMeta = {
   blend?: string;
   clip?: boolean;
   lock?: boolean;
+  mask?: boolean;
   group?: number;
   docLayerId?: number;
 };
@@ -38,6 +39,8 @@ export interface Layer {
   name: string;
   kind: LayerKind;
   rt: THREE.WebGLRenderTarget;
+  /** Layer mask: the layer only shows where the mask has alpha. Painting reveals, erasing hides. */
+  mask?: THREE.WebGLRenderTarget;
   visible: boolean;
   opacity: number;
   /** How the layer mixes with what is below it (see blend.ts); 'normal' when unset. */
@@ -58,10 +61,15 @@ type Entry = { layer: Layer; group?: undefined; members?: undefined } | { group:
 
 interface Snapshot {
   layerId: number;
+  /** The snapshot is of the layer's mask, not its pixels. */
+  mask?: boolean;
   rt: THREE.WebGLRenderTarget;
 }
 
-const UNDO_LIMIT = 5;
+/** Undo steps kept per texture: as many as fit in this many bytes of snapshots (a 2048 px snapshot is 32 MB). */
+const UNDO_BYTES = 480 * 1024 * 1024;
+const UNDO_MIN = 5;
+const UNDO_MAX = 60;
 const VECTOR_SAMPLES = 4;
 
 /** Brush for a stroke style at a given width in texels. Supplied by the studio (it owns the tips). */
@@ -102,7 +110,14 @@ export class PaintTarget {
   private readonly originalColor: THREE.Color | null;
   private readonly detached: boolean;
   private readonly clearBase: boolean;
-  private stroke: { layer: Layer; brush: Brush; tipTex: THREE.Texture } | null = null;
+  private stroke: { layer: Layer; brush: Brush; tipTex: THREE.Texture; toMask: boolean } | null = null;
+  /** Strokes, fills and moves go to the active layer's mask while this is on. */
+  editingMask = false;
+  /** Hide all paint to see the original texture (hold-to-compare). */
+  compare = false;
+  private redoStack: Snapshot[] = [];
+  private maskRT: THREE.WebGLRenderTarget | null = null;
+  private maskedRT: THREE.WebGLRenderTarget | null = null;
   /** Strokers for mirrored samples (symmetry), reused across strokers; `mirrorBegun` of them are in use. */
   private mirrors: Stroker[] = [];
   private mirrorBegun = 0;
@@ -192,11 +207,14 @@ export class PaintTarget {
     if (i < 0) return;
     const [layer] = this.layers.splice(i, 1);
     layer.rt.dispose();
-    this.undoStack = this.undoStack.filter((s) => {
-      if (s.layerId !== id) return true;
-      this.painter.release(s.rt);
-      return false;
-    });
+    layer.mask?.dispose();
+    for (const key of ['undoStack', 'redoStack'] as const) {
+      this[key] = this[key].filter((s) => {
+        if (s.layerId !== id) return true;
+        this.painter.release(s.rt);
+        return false;
+      });
+    }
     if (this.activeLayerId === id) this.activeLayerId = this.layers.find((l) => l.kind === 'paint')?.id ?? -1;
     this.dirty = true;
   }
@@ -216,13 +234,14 @@ export class PaintTarget {
   beginStroke(brush: Brush, seed: number, tipTex: THREE.Texture) {
     if (this.stroke) this.endStroke();
     const layer = this.paintLayer();
-    this.pushUndo(layer);
+    const toMask = this.editingMask && !!layer.mask;
+    this.pushUndo(layer, toMask);
     this.painter.clear(this.strokeRT);
     this.stroker.begin(seed);
     this.mirrorSeed = seed;
     this.mirrorBegun = 0;
     this.seamStrokers.clear();
-    this.stroke = { layer, brush, tipTex };
+    this.stroke = { layer, brush, tipTex, toMask };
   }
 
   /** The pointer left the surface: the next sample starts a new segment, no line is drawn across the gap. */
@@ -343,19 +362,24 @@ export class PaintTarget {
     for (let i = 0; i < this.mirrorBegun; i++) this.mirrors[i].end();
     for (const sk of this.seamStrokers.values()) sk.end();
     this.flushStroke();
-    const { layer, brush } = this.stroke;
-    this.painter.strokeOver(layer.rt, this.strokeRT.texture, brush.color, brush.opacity, brush.erase, !!layer.lockAlpha);
+    const { layer, brush, toMask } = this.stroke;
+    if (toMask) this.painter.strokeOver(layer.mask!, this.strokeRT.texture, brush.color, brush.opacity, brush.erase, false);
+    else this.painter.strokeOver(layer.rt, this.strokeRT.texture, brush.color, brush.opacity, brush.erase, !!layer.lockAlpha);
     layer.moveBase = null; // painted: the next move starts from the new pixels
     this.stroke = null;
     this.painter.clear(this.strokeRT);
     this.dirty = true;
   }
 
-  private pushUndo(layer: Layer) {
+  private pushUndo(layer: Layer, mask = false) {
+    const src = mask && layer.mask ? layer.mask : layer.rt;
     const rt = this.painter.acquire(this.width, this.height);
-    this.painter.copy(layer.rt.texture, rt);
-    this.undoStack.push({ layerId: layer.id, rt });
-    while (this.undoStack.length > UNDO_LIMIT) {
+    this.painter.copy(src.texture, rt);
+    this.undoStack.push({ layerId: layer.id, rt, mask });
+    for (const r of this.redoStack) this.painter.release(r.rt); // a new edit ends the redo line
+    this.redoStack = [];
+    const limit = Math.max(UNDO_MIN, Math.min(UNDO_MAX, Math.floor(UNDO_BYTES / (this.width * this.height * 8))));
+    while (this.undoStack.length > limit) {
       const old = this.undoStack.shift();
       if (old) this.painter.release(old.rt);
     }
@@ -371,17 +395,50 @@ export class PaintTarget {
     return this.undoStack.length > 0;
   }
 
+  get canRedo(): boolean {
+    return this.redoStack.length > 0;
+  }
+
+  get redoDepth(): number {
+    return this.redoStack.length;
+  }
+
+  get undoDepth(): number {
+    return this.undoStack.length;
+  }
+
+  /** Swap a snapshot with what the layer (or its mask) holds now; returns the snapshot of the current state. */
+  private swapSnapshot(snap: Snapshot): Snapshot | null {
+    const layer = this.layerById(snap.layerId);
+    const dst = layer && (snap.mask ? layer.mask : layer.rt);
+    if (!layer || !dst) {
+      this.painter.release(snap.rt);
+      return null;
+    }
+    const now = this.painter.acquire(this.width, this.height);
+    this.painter.copy(dst.texture, now);
+    this.painter.copy(snap.rt.texture, dst);
+    this.painter.release(snap.rt);
+    this.dirty = true;
+    return { layerId: snap.layerId, mask: snap.mask, rt: now };
+  }
+
   /** Undo the last raster stroke. Vector edits have their own history (see the studio). */
   undo(): boolean {
     if (this.stroke) this.endStroke();
     const snap = this.undoStack.pop();
     if (!snap) return false;
-    const layer = this.layerById(snap.layerId);
-    if (layer) {
-      this.painter.copy(snap.rt.texture, layer.rt);
-      this.dirty = true;
-    }
-    this.painter.release(snap.rt);
+    const redo = this.swapSnapshot(snap);
+    if (redo) this.redoStack.push(redo);
+    return true;
+  }
+
+  redo(): boolean {
+    if (this.stroke) this.endStroke();
+    const snap = this.redoStack.pop();
+    if (!snap) return false;
+    const undo = this.swapSnapshot(snap);
+    if (undo) this.undoStack.push(undo);
     return true;
   }
 
@@ -548,6 +605,7 @@ export class PaintTarget {
    * texture looks the same as the blend. `live` also draws the stroke being made on its layer.
    */
   private stackLayers(dst: THREE.WebGLRenderTarget, live: boolean) {
+    if (this.compare) return; // the original texture alone
     const p = this.painter;
     const blended = (m?: string) => !!m && m !== 'normal';
     const needFlat =
@@ -622,10 +680,11 @@ export class PaintTarget {
         continue;
       }
       const isLive = live && !!this.stroke && layer === this.stroke.layer;
+      const liveMask = isLive && this.stroke!.toMask; // the stroke is going into the layer's mask, not its pixels
       const isBlended = !!flat && blended(layer.blend);
       const locked = !!layer.lockAlpha && layer.kind === 'paint';
       let src = layer.rt.texture;
-      const bakeLive = isLive && (isBlended || locked || clipped);
+      const bakeLive = isLive && !liveMask && (isBlended || locked || clipped);
       if (bakeLive) {
         // the stroke is part of the layer while it is blended, locked or clipped, so it already looks like the result
         this.liveRT ??= p.createTarget(this.width, this.height, false);
@@ -633,6 +692,19 @@ export class PaintTarget {
         const { brush } = this.stroke!;
         p.strokeOver(this.liveRT, this.strokeRT.texture, brush.color, brush.opacity, brush.erase, locked);
         src = this.liveRT.texture;
+      }
+      if (layer.mask) {
+        let maskTex = layer.mask.texture;
+        if (liveMask) {
+          this.maskRT ??= p.createTarget(this.width, this.height, false);
+          const { brush } = this.stroke!;
+          p.copy(layer.mask.texture, this.maskRT);
+          p.strokeOver(this.maskRT, this.strokeRT.texture, brush.color, brush.opacity, brush.erase, false);
+          maskTex = this.maskRT.texture;
+        }
+        this.maskedRT ??= p.createTarget(this.width, this.height, false);
+        p.clipTo(this.maskedRT, src, maskTex);
+        src = this.maskedRT.texture;
       }
       if (!layer.clip) {
         shape = src;
@@ -649,12 +721,162 @@ export class PaintTarget {
         continue;
       }
       lay(src, layer.opacity);
-      if (isLive && !bakeLive) {
+      if (isLive && !bakeLive && !liveMask) {
         const { brush } = this.stroke!;
         p.strokeOver(dst, this.strokeRT.texture, brush.color, brush.opacity, brush.erase);
         if (flat && flat !== dst) p.strokeOver(flat, this.strokeRT.texture, brush.color, brush.opacity, brush.erase);
       }
     }
+  }
+
+  // ---- layer masks ------------------------------------------------------------
+
+  /** Give a paint layer a mask (all revealed) and start editing it. */
+  addMask(layerId: number): boolean {
+    const l = this.layerById(layerId);
+    if (!l || l.kind !== 'paint' || l.mask) return false;
+    l.mask = this.painter.createTarget(this.width, this.height, false);
+    this.painter.clearTo(l.mask, 1, 1, 1, 1);
+    this.activeLayerId = l.id;
+    this.editingMask = true;
+    this.dirty = true;
+    return true;
+  }
+
+  removeMask(layerId: number) {
+    const l = this.layerById(layerId);
+    if (!l?.mask) return;
+    l.mask.dispose();
+    l.mask = undefined;
+    for (const key of ['undoStack', 'redoStack'] as const) {
+      this[key] = this[key].filter((s) => {
+        if (!(s.layerId === layerId && s.mask)) return true;
+        this.painter.release(s.rt);
+        return false;
+      });
+    }
+    if (this.activeLayerId === layerId) this.editingMask = false;
+    this.dirty = true;
+  }
+
+  /** Whether strokes now go to this layer's mask. */
+  isEditingMask(layerId: number): boolean {
+    return this.editingMask && this.activeLayerId === layerId && !!this.layerById(layerId)?.mask;
+  }
+
+  /** The layer's mask as 8-bit alpha rows (v = 0 first), or null. Used to save it. */
+  readMask(layer: Layer): Uint8Array | null {
+    return layer.mask ? this.painter.readSRGB(layer.mask.texture, this.width, this.height) : null;
+  }
+
+  // ---- fill and eyedropper -----------------------------------------------------
+
+  /** Everything visible (the original texture and every layer) as 8-bit sRGB rows. */
+  private readVisible(): Uint8Array {
+    const p = this.painter;
+    const flat = (this.flatRT ??= p.createTarget(this.width, this.height, false));
+    const back = this.backdropTexture();
+    if (back) p.drawBase(flat, back, this.tint);
+    else p.clear(flat);
+    if (!this.compare) this.stackItems(this.entries(this.layers), flat, flat, false);
+    return p.readSRGB(flat.texture, this.width, this.height);
+  }
+
+  /** The colour on screen at a UV point, as 0..255 sRGB (alpha 0 where there is nothing at all). */
+  sampleVisible(u: number, v: number): { r: number; g: number; b: number; a: number } {
+    const px = this.readVisible();
+    const x = Math.min(this.width - 1, Math.max(0, Math.floor(u * this.width)));
+    const y = Math.min(this.height - 1, Math.max(0, Math.floor(v * this.height)));
+    const i = (y * this.width + x) * 4;
+    return { r: px[i], g: px[i + 1], b: px[i + 2], a: px[i + 3] };
+  }
+
+  /**
+   * Paint bucket: fill the pixels of the active layer (or of what is visible) that are close in colour to the one
+   * clicked, joined to it unless `contiguous` is off, and inside the clicked UV island when islands are kept.
+   */
+  fill(u: number, v: number, brush: Brush, o: { tolerance: number; contiguous: boolean; allLayers: boolean; grow: number }): boolean {
+    if (this.stroke) return false;
+    const W = this.width;
+    const H = this.height;
+    const layer = this.paintLayer();
+    const toMask = this.editingMask && !!layer.mask;
+    const px = o.allLayers && !toMask ? this.readVisible() : this.painter.readSRGB((toMask ? layer.mask! : layer.rt).texture, W, H);
+    const x0 = Math.min(W - 1, Math.max(0, Math.floor(u * W)));
+    const y0 = Math.min(H - 1, Math.max(0, Math.floor(v * H)));
+    const isl = this.islands && this.clipIslands ? this.islands : null;
+    const seedIsland = isl ? this.islandAt(u, v) : 0;
+    if (isl && !seedIsland) return false;
+    const allowed = (x: number, y: number) => !isl || isl.data[Math.floor((y * isl.size) / H) * isl.size + Math.floor((x * isl.size) / W)] === seedIsland;
+    const s = (y0 * W + x0) * 4;
+    const [sr, sg, sb, sa] = [px[s], px[s + 1], px[s + 2], px[s + 3]];
+    const tol = Math.max(0, Math.min(1, o.tolerance)) * 255;
+    const near = (i: number) => {
+      const a = px[i + 3];
+      if (sa < 8 && a < 8) return true;
+      return Math.max(Math.abs(px[i] - sr), Math.abs(px[i + 1] - sg), Math.abs(px[i + 2] - sb), Math.abs(a - sa)) <= tol;
+    };
+    let mask = new Uint8Array(W * H);
+    let count = 0;
+    if (o.contiguous) {
+      const stack: number[] = [x0, y0];
+      while (stack.length) {
+        const y = stack.pop()!;
+        let x = stack.pop()!;
+        while (x > 0 && !mask[y * W + x - 1] && near(((y * W) + x - 1) * 4) && allowed(x - 1, y)) x--;
+        let up = false;
+        let down = false;
+        for (; x < W && !mask[y * W + x] && near((y * W + x) * 4) && allowed(x, y); x++) {
+          mask[y * W + x] = 255;
+          count++;
+          if (y > 0) {
+            const ok = !mask[(y - 1) * W + x] && near(((y - 1) * W + x) * 4) && allowed(x, y - 1);
+            if (ok && !up) stack.push(x, y - 1);
+            up = ok;
+          }
+          if (y < H - 1) {
+            const ok = !mask[(y + 1) * W + x] && near(((y + 1) * W + x) * 4) && allowed(x, y + 1);
+            if (ok && !down) stack.push(x, y + 1);
+            down = ok;
+          }
+        }
+      }
+    } else {
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          if (near((y * W + x) * 4) && allowed(x, y)) {
+            mask[y * W + x] = 255;
+            count++;
+          }
+        }
+      }
+    }
+    if (!count) return false;
+    for (let g = 0; g < Math.min(8, Math.max(0, Math.round(o.grow))); g++) {
+      // grow by one pixel so the soft edge of what was painted before does not leave a halo
+      const next = mask.slice();
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          if (mask[y * W + x]) continue;
+          if ((x > 0 && mask[y * W + x - 1]) || (x < W - 1 && mask[y * W + x + 1]) || (y > 0 && mask[(y - 1) * W + x]) || (y < H - 1 && mask[(y + 1) * W + x])) {
+            if (allowed(x, y)) next[y * W + x] = 255;
+          }
+        }
+      }
+      mask = next;
+    }
+    const tex = new THREE.DataTexture(mask, W, H, THREE.RedFormat, THREE.UnsignedByteType);
+    tex.minFilter = THREE.NearestFilter;
+    tex.magFilter = THREE.NearestFilter;
+    tex.generateMipmaps = false;
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.needsUpdate = true;
+    this.pushUndo(layer, toMask);
+    this.painter.strokeOver(toMask ? layer.mask! : layer.rt, tex, brush.color, brush.opacity, brush.erase, !toMask && !!layer.lockAlpha);
+    tex.dispose();
+    layer.moveBase = null;
+    this.dirty = true;
+    return true;
   }
 
   // ---- folders and ordering ---------------------------------------------------
@@ -746,8 +968,11 @@ export class PaintTarget {
    * Replace all layers with saved ones, in order. `images[i]` is the pixels of paint layer i (sRGB), or null for
    * vector layers, which are redrawn from their documents.
    */
-  restoreLayers(meta: LayerMeta[], images: (ImageBitmap | null)[], groups: LayerGroup[] = []) {
-    for (const l of this.layers.splice(0)) l.rt.dispose();
+  restoreLayers(meta: LayerMeta[], images: (ImageBitmap | null)[], groups: LayerGroup[] = [], masks: (ImageBitmap | null)[] = []) {
+    this.editingMask = false;
+    for (const l of this.layers.splice(0)) { l.rt.dispose(); l.mask?.dispose(); }
+    for (const r of this.redoStack) this.painter.release(r.rt);
+    this.redoStack = [];
     this.groups = groups.map((g) => ({ ...g }));
     this.nextGroupId = Math.max(0, ...this.groups.map((g) => g.id)) + 1;
     for (const s of this.undoStack) this.painter.release(s.rt);
@@ -760,6 +985,16 @@ export class PaintTarget {
       layer.clip = !!m.clip;
       layer.lockAlpha = !!m.lock;
       layer.groupId = m.group !== undefined && this.groups.some((g) => g.id === m.group) ? m.group : undefined;
+      const mimg = masks[i];
+      if (m.mask && mimg) {
+        const mt = new THREE.Texture(mimg);
+        mt.flipY = false;
+        mt.colorSpace = THREE.NoColorSpace; // the mask is data: its alpha is what counts
+        mt.needsUpdate = true;
+        layer.mask = this.painter.createTarget(this.width, this.height, false);
+        this.painter.copyImage(mt, layer.mask);
+        mt.dispose();
+      }
       const img = images[i];
       if (!img) return;
       const tex = new THREE.Texture(img);
@@ -840,9 +1075,12 @@ export class PaintTarget {
 
   dispose() {
     if (this.stroke) this.endStroke();
-    for (const l of this.layers) l.rt.dispose();
-    for (const s of this.undoStack) this.painter.release(s.rt);
+    for (const l of this.layers) { l.rt.dispose(); l.mask?.dispose(); }
+    for (const s of [...this.undoStack, ...this.redoStack]) this.painter.release(s.rt);
     this.undoStack = [];
+    this.redoStack = [];
+    this.maskRT?.dispose();
+    this.maskedRT?.dispose();
     this.layers.length = 0;
     this.display.dispose();
     this.paintOnly?.dispose();

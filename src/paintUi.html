@@ -29,10 +29,13 @@
     <span class="sep"></span>
     <button id="t-brush" class="icon" title="Brush (B)">Brush</button>
     <button id="t-erase" class="icon" title="Erase (E)">Erase</button>
+    <button id="t-fill" class="icon" title="Fill (G)">Fill</button>
+    <button id="t-pick" class="icon" title="Eyedropper (I)">Pick</button>
     <button id="t-move" class="icon" title="Move image (M)">Move image</button>
     <span class="sep"></span>
     <button id="undo" title="Undo (Ctrl+Z)">Undo</button>
     <button id="redo" title="Redo (Ctrl+Shift+Z)">Redo</button>
+    <button id="compare" title="Hold to see the original texture without your paint (or hold \)">Compare</button>
     <span class="sep"></span>
     <button id="guide" title="Show the UV wireframe and seams">UV Guide</button>
     <span class="sep"></span>
@@ -103,6 +106,13 @@
     <div class="row"><label>Rotation</label><select id="rotMode" title="What turns the brush tip as you paint"><option value="fixed">Fixed</option><option value="direction">Follow stroke direction</option><option value="stylus">Stylus rotation</option></select></div>
     <div class="row" id="angleRow"><label>Angle</label><input id="angle" type="range" min="0" max="359" value="0" /><output id="angleOut">0°</output></div>
     <div class="row"><label>Colour</label><input id="color" type="color" value="#2b2118" /></div>
+    <div class="row"><label>Recent</label><div id="swatches" class="swatches"></div></div>
+    <div id="fillOpts" hidden>
+      <div class="row"><label>Tolerance</label><input id="fillTol" type="range" min="0" max="100" value="15" /><output id="fillTolOut">15%</output></div>
+      <div class="row"><label>Grow</label><input id="fillGrow" type="range" min="0" max="8" value="1" /><output id="fillGrowOut">1px</output></div>
+      <div class="row"><label style="display:flex;gap:6px;align-items:center"><input id="fillContig" type="checkbox" checked /> Only touching pixels</label></div>
+      <div class="row"><label style="display:flex;gap:6px;align-items:center"><input id="fillAll" type="checkbox" /> Sample all layers</label></div>
+    </div>
     <div class="row"><label>Krita bundle</label><input id="bundle" type="file" accept=".bundle,.zip,.kpp" /></div>
 
     <div class="row"><label style="display:flex;gap:6px;align-items:center"><input id="clipIslands" type="checkbox" checked /> Keep paint inside the UV island</label></div>

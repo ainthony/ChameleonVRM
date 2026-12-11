@@ -2,6 +2,7 @@ import { BLEND_MODES } from './studio/paint/blend.ts';
 import { MEDIA_ACCEPT } from './media.js';
 import { icon } from './icons.js';
 import { MAX_LAYERS } from './flatMaterial.js';
+import { PROP_BONES } from './props.js';
 import { wrapSlider } from './sliderNumber.js';
 import { exportTexturePng, exportUvPng } from './paintKit.js';
 
@@ -132,6 +133,73 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
       }));
   }
 
+  const boneSearch = new Set();
+  /** Search every bone in the skeleton (hair, tail, accessories, fingers...), as in the Props panel. */
+  function skeletonPicker(g, l, key) {
+    const all = [...(manager.skeletonBones?.() ?? new Map())].map(([id, b]) => ({ id, label: b.label }));
+    const items = all.slice(0, 600).map((b) =>
+      h('button', {
+        type: 'button', class: `pr-bone${b.id === l.follow.bone ? ' on' : ''}`, 'data-label': b.label.toLowerCase(),
+        onclick: () => { boneSearch.delete(key); manager.setFollow(g, { bone: b.id }, true, l); },
+      }, b.label));
+    const empty = h('p', { class: 'tx-empty', hidden: true }, 'No bone matches.');
+    const input = h('input', {
+      type: 'search', class: 'pr-search', placeholder: `Search ${all.length} bones…`, 'aria-label': 'Search bones', autocomplete: 'off', spellcheck: 'false',
+      oninput: () => {
+        const q = input.value.trim().toLowerCase();
+        let shown = 0;
+        for (const el of items) { const hit = !q || el.dataset.label.includes(q); el.hidden = !hit; if (hit) shown++; }
+        empty.hidden = shown > 0;
+      },
+    });
+    queueMicrotask(() => input.focus());
+    return h('div', { class: 'pr-picker' }, input, h('div', { class: 'pr-bones' }, items, empty),
+      all.length > 600 ? h('p', { class: 'tx-empty' }, `Showing the first 600 of ${all.length}. Search to narrow.`) : null,
+      h('button', { type: 'button', class: 'pr-reset', onclick: () => { boneSearch.delete(key); manager.emit(); } }, 'Close'));
+  }
+
+  /** Chowder only: pin the layer to a bone so it moves with the avatar. Off by default. */
+  function followRows(g, l, i) {
+    const f = l.follow;
+    const on = h('input', { type: 'checkbox', checked: f.on, 'aria-label': `Layer ${i + 1} follow a bone`, onchange: (ev) => manager.setFollow(g, { on: ev.target.checked }, true, l) });
+    const key = `${g.key}:${l.id}`;
+    const custom = f.bone.startsWith('n:') ? manager.skeletonBones?.().get(f.bone) : null;
+    const humanBones = PROP_BONES.filter(([b]) => manager.hasHumanBone?.(b) || b === f.bone);
+    const rows = [
+      h('label', { class: 'sw', title: 'Pin this Chowder layer to a bone so it moves with the avatar' }, on, 'Follow a bone'),
+    ];
+    if (f.on) {
+      rows.push(
+        h('div', { class: 'fr' }, h('span', { class: 'fl' }, 'Bone'),
+          h('select', {
+            'aria-label': `Layer ${i + 1} bone`,
+            onchange: (ev) => {
+              if (ev.target.value === '__other__') { boneSearch.add(key); manager.emit(); return; }
+              boneSearch.delete(key);
+              manager.setFollow(g, { bone: ev.target.value }, true, l);
+            },
+          },
+          custom ? h('option', { value: f.bone, selected: true }, `Other: ${custom.label}`) : null,
+          ...humanBones.map(([id, label]) => h('option', { value: id, selected: !custom && f.bone === id }, label)),
+          h('option', { value: '__other__' }, 'Other bones…'))),
+        boneSearch.has(key) ? skeletonPicker(g, l, key) : null,
+        sliderRow('Size', { min: 5, max: 150, step: 1, value: Math.round(f.size * 100), unit: '%', aria: `Layer ${i + 1} follow size`,
+          onInput: (v) => manager.setFollow(g, { size: v / 100 }, false, l), onCommit: (v) => manager.setFollow(g, { size: v / 100 }, true, l) }),
+        sliderRow('Left / right', { min: -100, max: 100, step: 1, value: Math.round(f.x * 100), unit: '%', aria: `Layer ${i + 1} follow left / right`,
+          onInput: (v) => manager.setFollow(g, { x: v / 100 }, false, l), onCommit: (v) => manager.setFollow(g, { x: v / 100 }, true, l) }),
+        sliderRow('Up / down', { min: -100, max: 100, step: 1, value: Math.round(f.y * 100), unit: '%', aria: `Layer ${i + 1} follow up / down`,
+          onInput: (v) => manager.setFollow(g, { y: v / 100 }, false, l), onCommit: (v) => manager.setFollow(g, { y: v / 100 }, true, l) }),
+        sliderRow('Tilt', { min: -180, max: 180, step: 1, value: Math.round(f.rx), unit: '°', aria: `Layer ${i + 1} follow tilt`,
+          onInput: (v) => manager.setFollow(g, { rx: v }, false, l), onCommit: (v) => manager.setFollow(g, { rx: v }, true, l) }),
+        sliderRow('Turn', { min: -180, max: 180, step: 1, value: Math.round(f.ry), unit: '°', aria: `Layer ${i + 1} follow turn`,
+          onInput: (v) => manager.setFollow(g, { ry: v }, false, l), onCommit: (v) => manager.setFollow(g, { ry: v }, true, l) }),
+        sliderRow('Roll', { min: -180, max: 180, step: 1, value: Math.round(f.rz), unit: '°', aria: `Layer ${i + 1} follow roll`,
+          onInput: (v) => manager.setFollow(g, { rz: v }, false, l), onCommit: (v) => manager.setFollow(g, { rz: v }, true, l) })
+      );
+    }
+    return h('div', { class: 'follow' }, ...rows);
+  }
+
   /** One effect layer. Position 0 is the bottom of the stack (just above the texture). */
   function layerCard(g, l, i) {
     const n = g.layers.length;
@@ -157,6 +225,7 @@ export function initTexturePanel({ list, filter, count, showAllBtn, manager, toa
         h('button', { type: 'button', 'aria-pressed': String(l.mode === 'screen'), onclick: () => manager.setMode(g, 'screen', l) }, 'Chowder'),
         h('button', { type: 'button', 'aria-pressed': String(l.mode === 'uv'), onclick: () => manager.setMode(g, 'uv', l) }, 'Follow UV')
       ),
+      l.mode === 'screen' ? followRows(g, l, i) : null,
       fileRow(g, 'Add texture', l.layer, 'layer', l),
       h('div', { class: 'fr', title: 'How this layer mixes with the texture and the layers below it' },
         h('span', { class: 'fl' }, 'Blend'),
